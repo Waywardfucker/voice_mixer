@@ -21,6 +21,8 @@ impl Default for AppCfg {
 #[derive(Serialize, Deserialize, Clone, PartialEq)]
 #[serde(default)]
 pub struct SoundCfg {
+    /// Стабильный номер звука: на него ссылаются бинды (не зависит от порядка в списке).
+    pub id: u64,
     pub name: String,
     pub path: String,
     pub volume: f32,
@@ -38,6 +40,7 @@ pub struct SoundCfg {
 impl Default for SoundCfg {
     fn default() -> Self {
         Self {
+            id: 0,
             name: String::new(),
             path: String::new(),
             volume: 1.0,
@@ -156,8 +159,23 @@ impl Config {
     pub fn load() -> Self {
         std::fs::read_to_string(Self::path())
             .ok()
-            .and_then(|s| toml::from_str(&s).ok())
+            .and_then(|s| toml::from_str::<Config>(&s).ok())
             .unwrap_or_default()
+            .normalize()
+    }
+
+    /// Назначить уникальные id звукам без номера (старые конфиги) или с повторяющимся номером.
+    pub fn normalize(mut self) -> Self {
+        let mut used = std::collections::HashSet::new();
+        let mut next = self.sounds.iter().map(|s| s.id).max().unwrap_or(0) + 1;
+        for s in self.sounds.iter_mut() {
+            if s.id == 0 || !used.insert(s.id) {
+                s.id = next;
+                next += 1;
+                used.insert(s.id);
+            }
+        }
+        self
     }
 
     pub fn save(&self) {
@@ -177,7 +195,7 @@ impl Config {
     }
 
     pub fn from_toml_str(s: &str) -> Result<Self, String> {
-        toml::from_str(s).map_err(|e| e.to_string())
+        toml::from_str::<Config>(s).map_err(|e| e.to_string()).map(|c| c.normalize())
     }
 
     // ───────── профили ─────────

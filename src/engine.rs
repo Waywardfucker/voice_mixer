@@ -26,6 +26,8 @@ pub struct Source {
     delay_ms: AtomicU32,
     enabled: AtomicBool,
     primed: AtomicBool,
+    /// Дробная позиция чтения между вызовами (адаптивная подстройка скорости).
+    phase: AtomicU32,
     peak: AtomicU32,
     pub denoise_on: AtomicBool,
     pub denoise_amt: AtomicU32,
@@ -45,6 +47,7 @@ impl Source {
             delay_ms: AtomicU32::new(0.0f32.to_bits()),
             enabled: AtomicBool::new(true),
             primed: AtomicBool::new(false),
+            phase: AtomicU32::new(0),
             peak: AtomicU32::new(0),
             denoise_on: AtomicBool::new(false),
             denoise_amt: AtomicU32::new(1.0f32.to_bits()),
@@ -61,7 +64,12 @@ impl Source {
         let old = f32::from_bits(self.delay_ms.load(Relaxed));
         self.volume.store(volume.to_bits(), Relaxed);
         self.delay_ms.store(delay_ms.to_bits(), Relaxed);
-        self.enabled.store(enabled, Relaxed);
+        let was_enabled = self.enabled.swap(enabled, Relaxed);
+        if enabled && !was_enabled {
+            // источник включили снова: старые недоигранные отсчёты не должны «выстрелить» в эфир
+            self.buf.lock().unwrap().clear();
+            self.primed.store(false, Relaxed);
+        }
         if (old - delay_ms).abs() > 0.5 {
             // новая задержка применится после повторного наполнения буфера
             self.primed.store(false, Relaxed);
@@ -96,23 +104,38 @@ impl Source {
 
         if !self.primed.load(Relaxed) && b.len() >= target {
             self.primed.store(true, Relaxed);
+            self.phase.store(0f32.to_bits(), Relaxed);
         }
         if self.primed.load(Relaxed) {
-            // дрейф часов: если накопилось сильно больше цели — отбрасываем лишнее
-            let max = target + (60.0 * rate as f32 / 1000.0) as usize * 2;
-            if b.len() > max {
+            // Накопилось слишком много (например, после паузы): отбрасываем лишнее разом. Редкий случай.
+            let hard = target + (250.0 * rate as f32 / 1000.0) as usize * 2;
+            if b.len() > hard {
                 let mut drop = b.len() - target;
                 drop -= drop % 2;
                 b.drain(..drop);
+                self.phase.store(0f32.to_bits(), Relaxed);
             }
-            let n = out.len().min(b.len());
-            for o in out.iter_mut().take(n) {
-                let v = b.pop_front().unwrap_or(0.0) * vol;
-                *o += v;
-                pk = pk.max(v.abs());
-            }
-            if n < out.len() {
-                self.primed.store(false, Relaxed); // буфер опустел — ждём наполнения
+            // Дрейф часов: читаем чуть быстрее или медленнее (до ±1 %), чтобы буфер плавно держался у цели.
+            let frames = out.len() / 2;
+            let mut phase = f32::from_bits(self.phase.load(Relaxed));
+            let ratio = drift_ratio(b.len(), target, rate);
+            let ok = read_adaptive(&mut b, frames, ratio, &mut phase, |k, l, r| {
+                let (l, r) = (l * vol, r * vol);
+                out[2 * k] += l;
+                out[2 * k + 1] += r;
+                pk = pk.max(l.abs()).max(r.abs());
+            });
+            if ok {
+                self.phase.store(phase.to_bits(), Relaxed);
+            } else {
+                // буфер опустел: доигрываем остаток и ждём наполнения
+                let n = out.len().min(b.len());
+                for o in out.iter_mut().take(n) {
+                    let v = b.pop_front().unwrap_or(0.0) * vol;
+                    *o += v;
+                    pk = pk.max(v.abs());
+                }
+                self.primed.store(false, Relaxed);
             }
         }
         let old = f32::from_bits(self.peak.load(Relaxed));
@@ -120,21 +143,60 @@ impl Source {
     }
 }
 
+/// Во сколько раз читать буфер быстрее номинала, чтобы его заполненность плавно вернулась к `target`.
+/// Ограничено ±1 %: на слух незаметно, зато нет щелчков от отбрасывания отсчётов.
+fn drift_ratio(len_samples: usize, target: usize, rate: u32) -> f32 {
+    let excess_frames = (len_samples as f32 - target as f32) / 2.0;
+    1.0 + (excess_frames / rate as f32).clamp(-0.01, 0.01)
+}
+
+/// Прочитать `frames` стерео-кадров из буфера с линейной интерполяцией и шагом `ratio`.
+/// `phase` — дробная позиция, переносится между вызовами. false, если данных не хватает (ничего не прочитано).
+fn read_adaptive(b: &mut VecDeque<f32>, frames: usize, ratio: f32, phase: &mut f32, mut f: impl FnMut(usize, f32, f32)) -> bool {
+    let need = (*phase + frames as f32 * ratio).ceil() as usize + 2;
+    if b.len() / 2 < need {
+        return false;
+    }
+    let mut pos = *phase;
+    for k in 0..frames {
+        let i = pos as usize;
+        let t = pos - i as f32;
+        let (l0, r0) = (b[2 * i], b[2 * i + 1]);
+        let (l1, r1) = (b[2 * i + 2], b[2 * i + 3]);
+        f(k, l0 + (l1 - l0) * t, r0 + (r1 - r0) * t);
+        pos += ratio;
+    }
+    let used = pos as usize;
+    *phase = pos - used as f32;
+    let n = (used * 2).min(b.len());
+    b.drain(..n);
+    true
+}
+
 // ───────────────────────────── Ресемплер ─────────────────────────────
 
 pub(crate) struct Resampler {
     step: f64,
     pos: f64,
-    prev: [f32; 2],
+    /// Три предыдущих кадра (y0, y1, y2): интерполяция идёт между y1 и y2.
+    h: [[f32; 2]; 3],
     pass: bool,
+}
+
+#[inline]
+fn catmull(y0: f32, y1: f32, y2: f32, y3: f32, t: f32) -> f32 {
+    let a = -0.5 * y0 + 1.5 * y1 - 1.5 * y2 + 0.5 * y3;
+    let b = y0 - 2.5 * y1 + 2.0 * y2 - 0.5 * y3;
+    let c = -0.5 * y0 + 0.5 * y2;
+    ((a * t + b) * t + c) * t + y1
 }
 
 impl Resampler {
     pub(crate) fn new(in_rate: u32, out_rate: u32) -> Self {
-        Self { step: in_rate as f64 / out_rate as f64, pos: 0.0, prev: [0.0; 2], pass: in_rate == out_rate }
+        Self { step: in_rate as f64 / out_rate as f64, pos: 0.0, h: [[0.0; 2]; 3], pass: in_rate == out_rate }
     }
 
-    /// Линейный ресемплинг стерео interleaved.
+    /// Ресемплинг стерео interleaved кубической интерполяцией (Catmull-Rom).
     pub(crate) fn process(&mut self, input: &[f32], out: &mut Vec<f32>) {
         if self.pass {
             out.extend_from_slice(input);
@@ -143,12 +205,13 @@ impl Resampler {
         for fr in input.chunks_exact(2) {
             while self.pos < 1.0 {
                 let t = self.pos as f32;
-                out.push(self.prev[0] * (1.0 - t) + fr[0] * t);
-                out.push(self.prev[1] * (1.0 - t) + fr[1] * t);
+                for c in 0..2 {
+                    out.push(catmull(self.h[0][c], self.h[1][c], self.h[2][c], fr[c], t));
+                }
                 self.pos += self.step;
             }
             self.pos -= 1.0;
-            self.prev = [fr[0], fr[1]];
+            self.h = [self.h[1], self.h[2], [fr[0], fr[1]]];
         }
     }
 }
@@ -424,9 +487,11 @@ where
     T: SizedSample + FromSample<f32>,
 {
     let ch = cfg.channels as usize;
-    let rate = cfg.sample_rate.0 as usize;
+    let rate32 = cfg.sample_rate.0;
+    let rate = rate32 as usize;
     let target = rate * 30 / 1000 * 2;
-    let max = rate * 120 / 1000 * 2;
+    let hard = rate * 250 / 1000 * 2;
+    let mut phase = 0.0f32;
     dev.build_output_stream(
         cfg,
         move |data: &mut [T], _| {
@@ -435,22 +500,27 @@ where
             let mut primed = mon.primed.load(Relaxed);
             if !primed && b.len() >= target {
                 primed = true;
+                phase = 0.0;
             }
-            if primed && b.len() > max {
+            if primed && b.len() > hard {
                 let mut drop = b.len() - target;
                 drop -= drop % 2;
                 b.drain(..drop);
+                phase = 0.0;
             }
-            for frame in data.chunks_mut(ch) {
-                let (l, r) = if primed && b.len() >= 2 {
-                    let l = b.pop_front().unwrap_or(0.0) * vol;
-                    let r = b.pop_front().unwrap_or(0.0) * vol;
-                    (soft(l), soft(r))
-                } else {
-                    primed = false;
-                    (0.0, 0.0)
-                };
-                write_frame(frame, l, r);
+            let frames = data.len() / ch;
+            let mut ok = false;
+            if primed {
+                let ratio = drift_ratio(b.len(), target, rate32);
+                ok = read_adaptive(&mut b, frames, ratio, &mut phase, |k, l, r| {
+                    write_frame(&mut data[k * ch..(k + 1) * ch], soft(l * vol), soft(r * vol));
+                });
+            }
+            if !ok {
+                primed = false;
+                for frame in data.chunks_mut(ch) {
+                    write_frame(frame, 0.0, 0.0);
+                }
             }
             mon.primed.store(primed, Relaxed);
         },

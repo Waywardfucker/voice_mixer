@@ -1,8 +1,9 @@
 //! Soundpad: проигрывание звуков (mp3, wav, ogg, flac, m4a/aac) прямо в итоговый микс.
-//! Файлы декодируются заранее в стерео на частоте устройства вывода и кэшируются в памяти.
+//! Файлы декодируются заранее в стерео на частоте устройства вывода и кэшируются в памяти
+//! в виде 16-битных отсчётов (вдвое компактнее f32).
 
 use crate::engine::Resampler;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
@@ -25,8 +26,11 @@ const MAX_VOICES: usize = 16;
 
 pub const EXTENSIONS: [&str; 6] = ["mp3", "wav", "ogg", "flac", "m4a", "aac"];
 
+type Pcm = Arc<Vec<i16>>;
+type Key = (String, u32);
+
 struct Voice {
-    data: Arc<Vec<f32>>,
+    data: Pcm,
     pos: usize,
     vol: f32,
     looped: bool,
@@ -36,13 +40,15 @@ struct Voice {
 }
 
 struct CacheEntry {
-    data: Arc<Vec<f32>>,
+    data: Pcm,
     used: u64,
 }
 
 pub struct Pad {
     voices: Mutex<Vec<Voice>>,
-    cache: Mutex<HashMap<(String, u32), CacheEntry>>,
+    cache: Mutex<HashMap<Key, CacheEntry>>,
+    /// Файлы, которые уже стоят в очереди на предзагрузку (чтобы не декодировать один и тот же дважды).
+    pending: Mutex<HashSet<Key>>,
     clock: AtomicU64,
     /// Частота устройства вывода (0 — вывод не работает).
     pub rate: AtomicU32,
@@ -55,6 +61,7 @@ impl Pad {
         Arc::new(Self {
             voices: Mutex::new(Vec::new()),
             cache: Mutex::new(HashMap::new()),
+            pending: Mutex::new(HashSet::new()),
             clock: AtomicU64::new(0),
             rate: AtomicU32::new(0),
             master: AtomicU32::new(1.0f32.to_bits()),
@@ -74,6 +81,15 @@ impl Pad {
         self.voices.lock().unwrap().iter().any(|v| v.path == path)
     }
 
+    /// Пути играющих сейчас звуков одним снимком (интерфейс берёт его раз за кадр,
+    /// а не блокирует аудио по разу на каждую плитку).
+    pub fn playing_paths(&self) -> Vec<String> {
+        let mut v: Vec<String> = self.voices.lock().unwrap().iter().map(|x| x.path.clone()).collect();
+        v.sort();
+        v.dedup();
+        v
+    }
+
     pub fn stop_all(&self) {
         self.voices.lock().unwrap().clear();
     }
@@ -84,7 +100,7 @@ impl Pad {
 
     /// Сколько памяти занимает кэш декодированных звуков, в байтах.
     pub fn cache_bytes(&self) -> usize {
-        self.cache.lock().unwrap().values().map(|e| e.data.len() * 4).sum()
+        self.cache.lock().unwrap().values().map(|e| e.data.len() * 2).sum()
     }
 
     /// Очистить кэш (кроме звуков, которые играют прямо сейчас).
@@ -92,11 +108,19 @@ impl Pad {
         self.cache.lock().unwrap().retain(|_, e| Arc::strong_count(&e.data) > 1);
     }
 
-    fn insert_cache(&self, key: (String, u32), data: Arc<Vec<f32>>) {
+    fn cache_get(&self, key: &Key) -> Option<Pcm> {
+        let mut c = self.cache.lock().unwrap();
+        c.get_mut(key).map(|e| {
+            e.used = self.clock.fetch_add(1, Relaxed);
+            e.data.clone()
+        })
+    }
+
+    fn insert_cache(&self, key: Key, data: Pcm) {
         let tick = self.clock.fetch_add(1, Relaxed);
         let mut c = self.cache.lock().unwrap();
         c.insert(key.clone(), CacheEntry { data, used: tick });
-        let mut total: usize = c.values().map(|e| e.data.len() * 4).sum();
+        let mut total: usize = c.values().map(|e| e.data.len() * 2).sum();
         while total > CACHE_BUDGET_BYTES {
             let victim = c
                 .iter()
@@ -106,7 +130,7 @@ impl Pad {
             match victim {
                 Some(k) => {
                     if let Some(e) = c.remove(&k) {
-                        total -= e.data.len() * 4;
+                        total -= e.data.len() * 2;
                     }
                 }
                 None => break,
@@ -128,7 +152,7 @@ impl Pad {
         }
         for v in voices.iter_mut() {
             let len = v.data.len();
-            let gain = v.vol * master;
+            let gain = v.vol * master * (1.0 / 32768.0);
             for o in out.iter_mut() {
                 if v.pos >= len {
                     if v.looped && len > 0 {
@@ -137,14 +161,14 @@ impl Pad {
                         break;
                     }
                 }
-                *o += v.data[v.pos] * gain;
+                *o += v.data[v.pos] as f32 * gain;
                 v.pos += 1;
             }
         }
         voices.retain(|v| v.looped || v.pos < v.data.len());
     }
 
-    fn start(&self, data: Arc<Vec<f32>>, path: &str, vol: f32, looped: bool, exclusive: bool, layer: bool) {
+    fn start(&self, data: Pcm, path: &str, vol: f32, looped: bool, exclusive: bool, layer: bool) {
         if data.is_empty() {
             return;
         }
@@ -170,14 +194,8 @@ impl Pad {
             *self.status.lock().unwrap() = "Микшер остановлен: звуку некуда играть".into();
             return;
         }
-        let cached = {
-            let mut c = self.cache.lock().unwrap();
-            c.get_mut(&(path.to_string(), rate)).map(|e| {
-                e.used = self.clock.fetch_add(1, Relaxed);
-                e.data.clone()
-            })
-        };
-        if let Some(d) = cached {
+        let key: Key = (path.to_string(), rate);
+        if let Some(d) = self.cache_get(&key) {
             self.start(d, path, vol, looped, exclusive, layer);
             return;
         }
@@ -185,36 +203,57 @@ impl Pad {
         let path = path.to_string();
         std::thread::spawn(move || {
             let _g = DECODE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-            match decode_file(&path, rate) {
-            Ok(d) => {
-                let d = Arc::new(d);
-                me.insert_cache((path.clone(), rate), d.clone());
-                me.start(d, &path, vol, looped, exclusive, layer);
-                me.status.lock().unwrap().clear();
-            }
-            Err(e) => {
-                *me.status.lock().unwrap() = format!("{}: {e}", short_name(&path));
-            }
-            }
+            // пока ждали очередь, звук мог уже декодироваться предзагрузкой
+            let data = match me.cache_get(&key) {
+                Some(d) => d,
+                None => match decode_file(&path, rate) {
+                    Ok(d) => {
+                        let d = Arc::new(d);
+                        me.insert_cache(key.clone(), d.clone());
+                        d
+                    }
+                    Err(e) => {
+                        *me.status.lock().unwrap() = format!("{}: {e}", short_name(&path));
+                        return;
+                    }
+                },
+            };
+            me.start(data, &path, vol, looped, exclusive, layer);
+            me.status.lock().unwrap().clear();
         });
     }
 
     /// Заранее декодировать файл в кэш (чтобы первое нажатие бинда не задерживалось).
+    /// Не делает ничего, если файл уже в кэше или в очереди, и пропускает загрузку,
+    /// когда кэш заполнен больше чем на три четверти.
     pub fn preload(self: &Arc<Self>, path: &str) {
         let rate = self.rate.load(Relaxed);
-        if rate == 0 || self.cache.lock().unwrap().contains_key(&(path.to_string(), rate)) {
+        if rate == 0 {
+            return;
+        }
+        let key: Key = (path.to_string(), rate);
+        if self.cache.lock().unwrap().contains_key(&key) {
+            return;
+        }
+        if !self.pending.lock().unwrap().insert(key.clone()) {
             return;
         }
         let me = self.clone();
         let path = path.to_string();
         std::thread::spawn(move || {
-            let _g = DECODE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-            match decode_file(&path, rate) {
-                Ok(d) => me.insert_cache((path.clone(), rate), Arc::new(d)),
-                Err(e) => {
-                    *me.status.lock().unwrap() = format!("{}: {e}", short_name(&path));
+            {
+                let _g = DECODE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                let full = me.cache_bytes() > CACHE_BUDGET_BYTES / 4 * 3;
+                if !full && me.cache_get(&key).is_none() {
+                    match decode_file(&path, rate) {
+                        Ok(d) => me.insert_cache(key.clone(), Arc::new(d)),
+                        Err(e) => {
+                            *me.status.lock().unwrap() = format!("{}: {e}", short_name(&path));
+                        }
+                    }
                 }
             }
+            me.pending.lock().unwrap().remove(&key);
         });
     }
 }
@@ -227,8 +266,8 @@ fn short_name(path: &str) -> String {
         .to_string()
 }
 
-/// Декодировать файл в стерео interleaved f32 на частоте `out_rate`.
-fn decode_file(path: &str, out_rate: u32) -> Result<Vec<f32>, String> {
+/// Декодировать файл в стерео interleaved i16 на частоте `out_rate`.
+fn decode_file(path: &str, out_rate: u32) -> Result<Vec<i16>, String> {
     let file = File::open(path).map_err(|e| format!("не удалось открыть файл ({e})"))?;
     let mss = MediaSourceStream::new(Box::new(file), Default::default());
     let mut hint = Hint::new();
@@ -294,7 +333,10 @@ fn decode_file(path: &str, out_rate: u32) -> Result<Vec<f32>, String> {
     }
     let mut out: Vec<f32> = if in_rate == out_rate {
         stereo
+    } else if let Some(o) = resample_sinc(&stereo, in_rate, out_rate) {
+        o
     } else {
+        // «неудобное» соотношение частот: кубическая интерполяция
         let mut rs = Resampler::new(in_rate, out_rate);
         let mut o = Vec::with_capacity(stereo.len() * out_rate as usize / in_rate as usize + 8);
         rs.process(&stereo, &mut o);
@@ -303,6 +345,69 @@ fn decode_file(path: &str, out_rate: u32) -> Result<Vec<f32>, String> {
     if out.len() % 2 != 0 {
         out.pop();
     }
-    out.shrink_to_fit();
-    Ok(out)
+    let pcm: Vec<i16> = out.iter().map(|&x| (x.clamp(-1.0, 1.0) * 32767.0).round() as i16).collect();
+    Ok(pcm)
+}
+
+fn gcd(a: u64, b: u64) -> u64 {
+    if b == 0 {
+        a
+    } else {
+        gcd(b, a % b)
+    }
+}
+
+/// Качественный ресемплинг стерео interleaved (оконный sinc, окно Блэкмана, 32 отсчёта, фильтр от алиасинга).
+/// Возвращает None, если частоты дают слишком большую таблицу коэффициентов.
+fn resample_sinc(input: &[f32], in_rate: u32, out_rate: u32) -> Option<Vec<f32>> {
+    const H: usize = 16;
+    const TAPS: usize = 2 * H;
+    let g = gcd(in_rate as u64, out_rate as u64);
+    let l = (out_rate as u64 / g) as usize; // число фаз
+    let m = (in_rate as u64 / g) as usize; // шаг по входу на l выходных отсчётов
+    if l == 0 || m == 0 || l > 2048 {
+        return None;
+    }
+    let cutoff = (out_rate as f64 / in_rate as f64).min(1.0);
+    let pi = std::f64::consts::PI;
+    let mut table = vec![0f32; l * TAPS];
+    for ph in 0..l {
+        let frac = ph as f64 / l as f64;
+        let mut tmp = [0f64; TAPS];
+        let mut sum = 0.0;
+        for k in 0..TAPS {
+            let d = (k as f64 - (H as f64 - 1.0)) - frac;
+            let x = d * cutoff;
+            let sinc = if x.abs() < 1e-12 { 1.0 } else { (pi * x).sin() / (pi * x) };
+            let wx = d / H as f64;
+            let win = if wx.abs() >= 1.0 { 0.0 } else { 0.42 + 0.5 * (pi * wx).cos() + 0.08 * (2.0 * pi * wx).cos() };
+            tmp[k] = cutoff * sinc * win;
+            sum += tmp[k];
+        }
+        for k in 0..TAPS {
+            table[ph * TAPS + k] = (tmp[k] / sum) as f32;
+        }
+    }
+    let frames_in = input.len() / 2;
+    let frames_out = (frames_in as u64 * l as u64 / m as u64) as usize;
+    let mut out = Vec::with_capacity(frames_out * 2);
+    for n in 0..frames_out {
+        let pos = n as u64 * m as u64;
+        let i = (pos / l as u64) as isize;
+        let ph = (pos % l as u64) as usize;
+        let row = &table[ph * TAPS..(ph + 1) * TAPS];
+        let (mut sl, mut sr) = (0f32, 0f32);
+        for k in 0..TAPS {
+            let j = i + k as isize - (H as isize - 1);
+            if j >= 0 && (j as usize) < frames_in {
+                let ju = j as usize;
+                let w = row[k];
+                sl += input[2 * ju] * w;
+                sr += input[2 * ju + 1] * w;
+            }
+        }
+        out.push(sl);
+        out.push(sr);
+    }
+    Some(out)
 }

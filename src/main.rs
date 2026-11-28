@@ -127,7 +127,7 @@ enum Target {
 
 #[derive(Clone)]
 enum Act {
-    Sound(usize),
+    Sound(u64),
     Action(String),
 }
 
@@ -142,9 +142,11 @@ struct HotRt {
 impl HotRt {
     fn run(&self, act: Act, ctx: &egui::Context) {
         match act {
-            Act::Sound(i) => {
+            Act::Sound(id) => {
                 let c = self.cfg.lock().unwrap();
-                play_cfg_sound(&self.shared, &c, i);
+                if let Some(i) = c.sounds.iter().position(|s| s.id == id) {
+                    play_cfg_sound(&self.shared, &c, i);
+                }
             }
             Act::Action(name) => {
                 if name == "stop_sounds" {
@@ -229,9 +231,9 @@ fn action_label(cfg: &Config, id: &str) -> String {
 
 fn signature(cfg: &Config) -> String {
     let mut s = String::new();
-    for (i, x) in cfg.sounds.iter().enumerate() {
+    for x in cfg.sounds.iter() {
         if !x.key.is_empty() {
-            s.push_str(&format!("S{i}={};", x.key));
+            s.push_str(&format!("S{}={};", x.id, x.key));
         }
     }
     for x in &cfg.binds {
@@ -296,7 +298,8 @@ fn add_sound(cfg: &mut Config, path: &str) -> bool {
     }
     let name = p.file_stem().and_then(|n| n.to_str()).unwrap_or("звук").to_string();
     let volume = cfg.pad_default_volume;
-    cfg.sounds.push(SoundCfg { name, path: path.to_string(), volume, ..Default::default() });
+    let id = cfg.sounds.iter().map(|s| s.id).max().unwrap_or(0) + 1;
+    cfg.sounds.push(SoundCfg { id, name, path: path.to_string(), volume, ..Default::default() });
     true
 }
 
@@ -319,7 +322,8 @@ struct App {
     capture: Option<Target>,
     capture_msg: String,
     preloaded_rate: u32,
-    last_trim: Instant,
+    save_at: Option<Instant>,
+    pad_playing: Vec<String>,
     // Soundpad: поиск, фильтры, страницы
     pad_search: String,
     pad_group: String,
@@ -334,8 +338,16 @@ struct App {
 }
 
 impl App {
+    /// Записать конфиг на диск, если есть несохранённые изменения.
+    fn flush_cfg(&mut self) {
+        if self.save_at.take().is_some() {
+            self.cfg.save();
+        }
+    }
+
     fn new(ctx: &egui::Context, cfg: Config, tx: Sender<Config>, shared: Arc<Shared>) -> Self {
         let shared_cfg = Arc::new(Mutex::new(cfg.clone()));
+        let _ = SHARED_CFG.set(shared_cfg.clone());
         let dirty = Arc::new(AtomicBool::new(false));
         let hk_map: Arc<Mutex<HashMap<u32, Act>>> = Arc::new(Mutex::new(HashMap::new()));
         let rt = Arc::new(HotRt {
@@ -364,7 +376,8 @@ impl App {
             capture: None,
             capture_msg: String::new(),
             preloaded_rate: 0,
-            last_trim: Instant::now(),
+            save_at: None,
+            pad_playing: Vec::new(),
             pad_search: String::new(),
             pad_group: String::new(),
             pad_page: 0,
@@ -393,9 +406,9 @@ impl App {
         self.hk_msgs.clear();
         if !paused {
             let mut want: Vec<(String, Act, String)> = Vec::new();
-            for (i, x) in self.cfg.sounds.iter().enumerate() {
+            for x in self.cfg.sounds.iter() {
                 if !x.key.is_empty() {
-                    want.push((x.key.clone(), Act::Sound(i), x.name.clone()));
+                    want.push((x.key.clone(), Act::Sound(x.id), x.name.clone()));
                 }
             }
             for x in &self.cfg.binds {
@@ -733,6 +746,7 @@ impl App {
 
     fn ui_pad(&mut self, ui: &mut egui::Ui) {
         let shared = self.shared.clone();
+        self.pad_playing = shared.pad.playing_paths();
         card(ui, "Soundpad · звуки в микс", |ui| {
             ui.horizontal_wrapped(|ui| {
                 if ui.button("Добавить звуки…").clicked() {
@@ -939,7 +953,7 @@ impl App {
             let s = &self.cfg.sounds[i];
             (s.path.clone(), s.name.clone(), s.key.clone(), s.group.trim().to_string())
         };
-        let playing = self.shared.pad.is_playing(&path);
+        let playing = self.pad_playing.iter().any(|p| *p == path);
         let capturing = self.capture == Some(Target::Sound(i));
         let (rect, resp) = ui.allocate_exact_size(vec2(w, 60.0), Sense::click());
         let p = pal();
@@ -1350,14 +1364,27 @@ impl App {
     }
 }
 
+impl Drop for App {
+    fn drop(&mut self) {
+        self.flush_cfg();
+    }
+}
+
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        if ctx.input(|i| i.viewport().close_requested()) && self.cfg.tray_on_close && self.tray.is_some() {
+        if ctx.input(|i| i.viewport().close_requested())
+            && !QUIT.load(Ordering::Relaxed)
+            && self.cfg.tray_on_close
+            && self.tray.is_some()
+        {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
             VISIBLE.store(false, Ordering::Relaxed);
-            trim_memory();
-            self.last_trim = Instant::now();
+            self.flush_cfg();
+            // вернуть память системе один раз при сворачивании в трей, и только если не играет звук
+            if self.shared.pad.playing() == 0 {
+                trim_memory();
+            }
         }
 
         // изменения, сделанные горячими клавишами
@@ -1382,7 +1409,7 @@ impl eframe::App for App {
         let rate = self.shared.pad.rate.load(std::sync::atomic::Ordering::Relaxed);
         if rate != 0 && rate != self.preloaded_rate {
             self.preloaded_rate = rate;
-            for s in &self.cfg.sounds {
+            for s in self.cfg.sounds.iter().filter(|s| !s.key.is_empty()) {
                 self.shared.pad.preload(&s.path);
             }
         }
@@ -1400,7 +1427,7 @@ impl eframe::App for App {
                 });
         }
         if self.cfg != before {
-            self.cfg.save();
+            self.save_at = Some(Instant::now() + Duration::from_millis(500));
             let _ = self.tx.send(self.cfg.clone());
             *self.shared_cfg.lock().unwrap() = self.cfg.clone();
             if self.cfg.theme != before.theme {
@@ -1420,13 +1447,13 @@ impl eframe::App for App {
             self.sync_hotkeys(sig == "~capture");
         }
 
+        if self.save_at.map_or(false, |t| Instant::now() >= t) {
+            self.flush_cfg();
+        }
+
         // Частота перерисовки: быстро только когда окно открыто и есть что анимировать.
         let playing = self.shared.pad.playing() > 0;
         let ms = if !visible {
-            if self.last_trim.elapsed() >= Duration::from_secs(60) {
-                trim_memory();
-                self.last_trim = Instant::now();
-            }
             1500
         } else if self.tab == Tab::Mixer || self.capture.is_some() || playing {
             60
@@ -1581,6 +1608,31 @@ fn apply_style(ctx: &egui::Context) {
 
 /// Окно видно на экране (не в трее и не свёрнуто). Когда нет, интерфейс не рисуется.
 static VISIBLE: AtomicBool = AtomicBool::new(true);
+/// Пользователь выбрал «Выход»: закрытие окна больше не сворачивает в трей.
+static QUIT: AtomicBool = AtomicBool::new(false);
+/// Актуальный конфиг для сохранения при выходе.
+static SHARED_CFG: std::sync::OnceLock<Arc<Mutex<Config>>> = std::sync::OnceLock::new();
+
+/// Попросить окно закрыться штатно (WM_CLOSE), чтобы корректно сработали деструкторы:
+/// иконка в трее убирается, конфиг сохраняется. Если окно скрыто и кадры не идут, через 2,5 с выход принудительный.
+fn request_quit(ctx: &egui::Context) {
+    QUIT.store(true, Ordering::Relaxed);
+    if let Some(c) = SHARED_CFG.get() {
+        c.lock().unwrap().save();
+    }
+    let h = find_own_window();
+    if h != 0 {
+        unsafe {
+            PostMessageW(h, 0x0010, 0, 0); // WM_CLOSE
+        }
+    }
+    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+    ctx.request_repaint();
+    std::thread::spawn(|| {
+        std::thread::sleep(Duration::from_millis(2500));
+        std::process::exit(0);
+    });
+}
 
 #[repr(C)]
 struct ProcMemCounters {
@@ -1618,6 +1670,7 @@ extern "system" {
     fn IsIconic(hwnd: isize) -> i32;
     fn BringWindowToTop(hwnd: isize) -> i32;
     fn SetForegroundWindow(hwnd: isize) -> i32;
+    fn PostMessageW(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> i32;
 }
 
 extern "system" fn find_window_cb(hwnd: isize, lparam: isize) -> i32 {
@@ -1762,7 +1815,7 @@ fn make_tray(ctx: &egui::Context) -> Option<TrayIcon> {
         if e.id == show_id {
             show_window(&c);
         } else if e.id == quit_id {
-            std::process::exit(0);
+            request_quit(&c);
         }
     }));
     let c2 = ctx.clone();

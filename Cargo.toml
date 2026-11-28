@@ -1,6 +1,6 @@
 [package]
 name = "voice-mixer"
-version = "0.3.2"
+version = "0.3.3"
 edition = "2021"
 
 [dependencies]
@@ -16,6 +16,9 @@ winreg = "0.52"
 global-hotkey = "0.6"
 rfd = "0.15"
 symphonia = { version = "0.5", features = ["mp3", "aac", "wav", "ogg", "vorbis", "flac", "pcm", "isomp4"] }
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
 
 [profile.release]
 opt-level = 3

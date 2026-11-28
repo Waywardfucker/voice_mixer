@@ -15,7 +15,7 @@
 
 <br />
 
-<img src="docs/screenshot.jpg" alt="Интерфейс Voice Mixer" width="880" />
+<img src="docs/screenshot.png" alt="Интерфейс Voice Mixer" width="880" />
 
 </div>
 

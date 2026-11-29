@@ -1,6 +1,6 @@
 [package]
 name = "voice-mixer"
-version = "0.3.3"
+version = "0.4.0"
 edition = "2021"
 
 [dependencies]
@@ -15,6 +15,10 @@ tray-icon = "0.19"
 winreg = "0.52"
 global-hotkey = "0.6"
 rfd = "0.15"
+ureq = { version = "2", default-features = false, features = ["native-tls"] }
+native-tls = "0.2"
+serde_json = "1"
+sha2 = "0.10"
 symphonia = { version = "0.5", features = ["mp3", "aac", "wav", "ogg", "vorbis", "flac", "pcm", "isomp4"] }
 
 [target.'cfg(windows)'.build-dependencies]

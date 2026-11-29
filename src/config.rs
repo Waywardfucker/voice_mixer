@@ -106,6 +106,10 @@ pub struct Config {
     pub pad_view: String,
     /// Сколько звуков на странице (0 — все)
     pub pad_per_page: u32,
+    /// Проверять наличие новой версии на GitHub
+    pub update_check: bool,
+    /// «ask» — спрашивать перед установкой, «auto» — устанавливать автоматически (только при совпадении контрольной суммы)
+    pub update_mode: String,
     pub sounds: Vec<SoundCfg>,
     pub binds: Vec<BindCfg>,
 }
@@ -140,6 +144,8 @@ impl Default for Config {
             pad_default_volume: 1.0,
             pad_view: "Плитки".into(),
             pad_per_page: 24,
+            update_check: true,
+            update_mode: "ask".into(),
             sounds: vec![],
             binds: vec![],
         }

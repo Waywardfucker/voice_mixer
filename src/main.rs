@@ -3,6 +3,7 @@
 mod config;
 mod engine;
 mod soundpad;
+mod update;
 
 use config::{AppCfg, BindCfg, Config, SoundCfg};
 use global_hotkey::hotkey::HotKey;
@@ -76,9 +77,11 @@ const PRESETS: [(&str, &str); 6] = [
 
 fn main() -> eframe::Result<()> {
     let minimized = std::env::args().any(|a| a == "--minimized");
-    if !acquire_single_instance(minimized) {
+    let after_update = std::env::args().any(|a| a == "--after-update");
+    if !acquire_single_instance(minimized, after_update) {
         return Ok(());
     }
+    update::cleanup_old();
     let cfg = Config::load();
     cfg.save();
     set_theme(&cfg.theme);
@@ -183,6 +186,26 @@ impl HotRt {
             }
         }
     }
+}
+
+/// Периодическая проверка обновлений: через 12 секунд после запуска и затем раз в 6 часов.
+fn start_update_thread(ctx: egui::Context, upd: Arc<update::Updater>, cfg: Arc<Mutex<Config>>) {
+    std::thread::Builder::new()
+        .name("updates".into())
+        .spawn(move || {
+            std::thread::sleep(Duration::from_secs(12));
+            loop {
+                let (check, auto) = {
+                    let c = cfg.lock().unwrap();
+                    (c.update_check, c.update_mode == "auto")
+                };
+                if check {
+                    upd.check_blocking(&ctx, auto);
+                }
+                std::thread::sleep(Duration::from_secs(6 * 3600));
+            }
+        })
+        .ok();
 }
 
 fn start_hotkey_thread(ctx: egui::Context, map: Arc<Mutex<HashMap<u32, Act>>>, rt: Arc<HotRt>) {
@@ -323,6 +346,9 @@ struct App {
     capture_msg: String,
     preloaded_rate: u32,
     save_at: Option<Instant>,
+    upd: Arc<update::Updater>,
+    upd_dismissed: String,
+    upd_msg: String,
     pad_playing: Vec<String>,
     // Soundpad: поиск, фильтры, страницы
     pad_search: String,
@@ -358,6 +384,8 @@ impl App {
         });
         start_hotkey_thread(ctx.clone(), hk_map.clone(), rt);
         start_show_listener(ctx.clone());
+        let upd = update::Updater::new();
+        start_update_thread(ctx.clone(), upd.clone(), shared_cfg.clone());
         let mut app = Self {
             cfg,
             tx,
@@ -377,6 +405,9 @@ impl App {
             capture_msg: String::new(),
             preloaded_rate: 0,
             save_at: None,
+            upd,
+            upd_dismissed: String::new(),
+            upd_msg: String::new(),
             pad_playing: Vec::new(),
             pad_search: String::new(),
             pad_group: String::new(),
@@ -542,6 +573,8 @@ impl App {
         });
         ui.label(RichText::new(&info.out_status).small().color(pal().dim));
         ui.add_space(10.0);
+
+        self.ui_update_banner(ui);
 
         // ── Вкладки ──
         ui.horizontal(|ui| {
@@ -1080,6 +1113,66 @@ impl App {
         ui.label(RichText::new(&self.cfg.sounds[i].path).small().color(pal().dim));
     }
 
+    /// Плашка об обновлении над вкладками.
+    fn ui_update_banner(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        match self.upd.get() {
+            update::State::Available(rel) => {
+                if self.upd_dismissed == rel.version {
+                    return;
+                }
+                card(ui, &format!("Доступна версия {}", rel.version), |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(format!("Сейчас установлена {}.", update::CURRENT));
+                        if ui.button("Обновить").clicked() {
+                            self.upd.install(ctx.clone(), rel.clone());
+                        }
+                        if ui.button("Что нового").clicked() {
+                            ctx.open_url(egui::OpenUrl::new_tab(rel.page.clone()));
+                        }
+                        if ui.button("Позже").clicked() {
+                            self.upd_dismissed = rel.version.clone();
+                        }
+                    });
+                    if rel.sha256.is_none() {
+                        ui.label(
+                            RichText::new("У релиза нет контрольной суммы: файл нельзя проверить, поэтому автоматическая установка отключена.")
+                                .small()
+                                .color(YELLOW),
+                        );
+                    }
+                    if !rel.notes.trim().is_empty() {
+                        ui.collapsing("Что изменилось", |ui| {
+                            ui.label(RichText::new(&rel.notes).small().color(pal().dim));
+                        });
+                    }
+                });
+            }
+            update::State::Downloading { version, percent } => {
+                card(ui, &format!("Загрузка версии {version}"), |ui| {
+                    ui.add(egui::ProgressBar::new(percent / 100.0).show_percentage());
+                });
+            }
+            update::State::Ready(v) => {
+                card(ui, &format!("Версия {v} установлена"), |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("Чтобы пользоваться ею, перезапустите программу.");
+                        if ui.button("Перезапустить сейчас").clicked() {
+                            match update::restart(false) {
+                                Ok(()) => request_quit(&ctx),
+                                Err(e) => self.upd_msg = e,
+                            }
+                        }
+                    });
+                    if !self.upd_msg.is_empty() {
+                        ui.label(RichText::new(&self.upd_msg).small().color(RED));
+                    }
+                });
+            }
+            _ => {}
+        }
+    }
+
     fn ui_binds(&mut self, ui: &mut egui::Ui) {
         card(ui, "Бинды · глобальные горячие клавиши", |ui| {
             ui.label(
@@ -1142,6 +1235,7 @@ impl App {
     fn ui_settings(&mut self, ui: &mut egui::Ui) {
         let info = self.shared.info.lock().unwrap().clone();
         let shared = self.shared.clone();
+        let ctx = ui.ctx().clone();
 
         // ── Выход ──
         card(ui, "Выход · виртуальный кабель", |ui| {
@@ -1348,6 +1442,42 @@ impl App {
                 RichText::new("Приватная память показывает реальное потребление. Если она постоянно растёт, создайте Issue на GitHub.")
                     .small()
                     .color(pal().dim),
+            );
+        });
+
+        card(ui, "Обновления", |ui| {
+            ui.label(format!("Текущая версия: {}", update::CURRENT));
+            let status = match self.upd.get() {
+                update::State::Idle => "Ещё не проверялось".to_string(),
+                update::State::Checking => "Проверка…".to_string(),
+                update::State::UpToDate => "У вас последняя версия".to_string(),
+                update::State::Available(r) => format!("Доступна версия {}", r.version),
+                update::State::Downloading { version, percent } => format!("Загрузка {version}: {percent:.0}%"),
+                update::State::Ready(v) => format!("Версия {v} установлена, нужен перезапуск"),
+                update::State::Error(e) => format!("Ошибка: {e}"),
+            };
+            ui.label(RichText::new(status).color(pal().accent_light));
+            if ui.button("Проверить сейчас").clicked() {
+                self.upd_dismissed.clear();
+                self.upd.check(ctx.clone());
+            }
+            ui.checkbox(&mut self.cfg.update_check, "Проверять обновления при запуске и раз в 6 часов");
+            ui.horizontal(|ui| {
+                ui.label("Установка");
+                let sel = if self.cfg.update_mode == "auto" { "автоматически" } else { "спрашивать" };
+                egui::ComboBox::from_id_salt("upd_mode").selected_text(sel).show_ui(ui, |ui| {
+                    ui.selectable_value(&mut self.cfg.update_mode, "ask".to_string(), "спрашивать");
+                    ui.selectable_value(&mut self.cfg.update_mode, "auto".to_string(), "автоматически");
+                });
+            });
+            ui.label(
+                RichText::new(
+                    "Проверка обращается к GitHub и скачивает только voice-mixer.exe из релизов этого проекта. \
+                     Файл проверяется по контрольной сумме SHA-256, старая версия остаётся до перезапуска. \
+                     Автоматическая установка работает только если у релиза есть контрольная сумма.",
+                )
+                .small()
+                .color(pal().dim),
             );
         });
 
@@ -1659,6 +1789,7 @@ extern "system" {
     fn WaitForSingleObject(handle: isize, millis: u32) -> u32;
     fn GetLastError() -> u32;
     fn GetCurrentProcessId() -> u32;
+    fn CloseHandle(handle: isize) -> i32;
 }
 
 #[link(name = "user32")]
@@ -1727,22 +1858,36 @@ fn wide(s: &str) -> Vec<u16> {
 
 /// true — это первая копия, можно продолжать запуск.
 /// false — копия уже запущена: ей отправлен сигнал показать окно (если запуск не автозапуском в трей).
-fn acquire_single_instance(quiet: bool) -> bool {
-    unsafe {
-        let m = CreateMutexW(std::ptr::null(), 0, wide("Local\\VoiceMixer.SingleInstance").as_ptr());
-        let already = m != 0 && GetLastError() == 183; // ERROR_ALREADY_EXISTS
-        let ev = CreateEventW(std::ptr::null(), 0, 0, wide("Local\\VoiceMixer.ShowWindow").as_ptr());
-        if already {
-            if !quiet && ev != 0 {
-                SetEvent(ev);
+/// `wait` — перезапуск после обновления: ждём до 15 с, пока закроется прежняя копия.
+fn acquire_single_instance(quiet: bool, wait: bool) -> bool {
+    let attempts = if wait { 60 } else { 1 };
+    for n in 0..attempts {
+        unsafe {
+            let m = CreateMutexW(std::ptr::null(), 0, wide("Local\\VoiceMixer.SingleInstance").as_ptr());
+            let already = m != 0 && GetLastError() == 183; // ERROR_ALREADY_EXISTS
+            if !already {
+                let ev = CreateEventW(std::ptr::null(), 0, 0, wide("Local\\VoiceMixer.ShowWindow").as_ptr());
+                // дескрипторы живут до конца процесса: пока он работает, вторая копия не запустится
+                INSTANCE_MUTEX.store(m, Ordering::Relaxed);
+                SHOW_EVENT.store(ev, Ordering::Relaxed);
+                return true;
             }
-            return false;
+            if m != 0 {
+                CloseHandle(m); // иначе объект не исчезнет, даже когда прежняя копия закроется
+            }
+            if !wait && !quiet {
+                let ev = CreateEventW(std::ptr::null(), 0, 0, wide("Local\\VoiceMixer.ShowWindow").as_ptr());
+                if ev != 0 {
+                    SetEvent(ev);
+                    CloseHandle(ev);
+                }
+            }
         }
-        // дескрипторы живут до конца процесса: пока он работает, вторая копия не запустится
-        INSTANCE_MUTEX.store(m, Ordering::Relaxed);
-        SHOW_EVENT.store(ev, Ordering::Relaxed);
-        true
+        if n + 1 < attempts {
+            std::thread::sleep(Duration::from_millis(250));
+        }
     }
+    false
 }
 
 /// Ждёт сигнала от второй копии и показывает окно этой.

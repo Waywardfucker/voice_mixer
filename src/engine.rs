@@ -2,11 +2,12 @@
 //! process loopback), микширование и вывод в виртуальный кабель (cpal).
 
 use crate::config::Config;
+use crate::dsp::{smooth_coef, MicDsp, MicParams};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, Sample, SampleFormat, SizedSample, Stream, StreamConfig};
 use std::collections::{HashSet, VecDeque};
 use std::error::Error;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -29,12 +30,11 @@ pub struct Source {
     /// Дробная позиция чтения между вызовами (адаптивная подстройка скорости).
     phase: AtomicU32,
     peak: AtomicU32,
-    pub denoise_on: AtomicBool,
-    pub denoise_amt: AtomicU32,
-    pub gate_on: AtomicBool,
-    pub gate_thr: AtomicU32,
-    pub gate_hold: AtomicU32,
-    pub gate_depth: AtomicU32,
+    /// Настройки обработки микрофона (для приложений не используются).
+    pub params: Mutex<MicParams>,
+    params_ver: AtomicU64,
+    /// Текущее сжатие компрессора, дБ (биты f32)
+    comp_gr: AtomicU32,
     pub vad: AtomicU32,
     pub status: Mutex<String>,
 }
@@ -49,15 +49,26 @@ impl Source {
             primed: AtomicBool::new(false),
             phase: AtomicU32::new(0),
             peak: AtomicU32::new(0),
-            denoise_on: AtomicBool::new(false),
-            denoise_amt: AtomicU32::new(1.0f32.to_bits()),
-            gate_on: AtomicBool::new(false),
-            gate_thr: AtomicU32::new(0.5f32.to_bits()),
-            gate_hold: AtomicU32::new(200.0f32.to_bits()),
-            gate_depth: AtomicU32::new(40.0f32.to_bits()),
+            params: Mutex::new(MicParams::default()),
+            params_ver: AtomicU64::new(0),
+            comp_gr: AtomicU32::new(0),
             vad: AtomicU32::new(0),
             status: Mutex::new(String::new()),
         })
+    }
+
+    /// Новые настройки обработки: применятся в аудиопотоке на следующем буфере.
+    pub fn set_params(&self, p: MicParams) {
+        let mut cur = self.params.lock().unwrap();
+        if *cur != p {
+            *cur = p;
+            self.params_ver.fetch_add(1, Relaxed);
+        }
+    }
+
+    /// Сжатие компрессора сейчас, дБ.
+    pub fn comp_gr_db(&self) -> f32 {
+        f32::from_bits(self.comp_gr.load(Relaxed))
     }
 
     pub fn set(&self, volume: f32, delay_ms: f32, enabled: bool) {
@@ -223,6 +234,8 @@ pub struct Info {
     pub in_devices: Vec<String>,
     pub out_devices: Vec<String>,
     pub active_mic: String,
+    /// Номер записи в списке микрофонов, которая сейчас используется
+    pub active_mic_idx: Option<usize>,
     pub out_status: String,
     pub monitor_status: String,
 }
@@ -531,8 +544,6 @@ where
 
 const DN_RATE: u32 = 48_000;
 const DN_FRAME: usize = 480; // 10 мс при 48 кГц — размер кадра RNNoise
-const GATE_ATTACK: f32 = 0.007; // быстрое открытие гейта (~3 мс)
-const GATE_RELEASE: f32 = 0.0004; // плавное закрытие (~50 мс)
 
 fn build_in<T>(
     dev: &cpal::Device,
@@ -546,21 +557,34 @@ where
     f32: FromSample<T>,
 {
     let ch = cfg.channels as usize;
-    // микрофон → 48 кГц → (шумоподавление) → частота устройства вывода
+    // микрофон → 48 кГц → фильтры → (шумоподавление) → эквалайзер/гейт/компрессор → частота устройства вывода
     let mut rs_in = Resampler::new(cfg.sample_rate.0, DN_RATE);
     let mut rs_out = Resampler::new(DN_RATE, out_rate);
     let mut dn = nnnoiseless::DenoiseState::new();
+    let mut dn2 = nnnoiseless::DenoiseState::new(); // второй проход («усиленное» шумоподавление)
+    let mut dsp = MicDsp::new();
+    let mut params = src.params.lock().unwrap().clone();
+    dsp.update(&params);
+    let mut ver_seen = src.params_ver.load(Relaxed);
     let mut stereo: Vec<f32> = Vec::new();
     let mut s48: Vec<f32> = Vec::new();
     let mut proc: Vec<f32> = Vec::new();
     let mut out: Vec<f32> = Vec::new();
     let mut pend: Vec<f32> = Vec::new(); // моно, 48 кГц, в шкале i16
     let mut frame_out = [0.0f32; DN_FRAME];
+    let mut frame2 = [0.0f32; DN_FRAME];
     let mut gain = 1.0f32;
     let mut hold_left = 0i32;
     dev.build_input_stream(
         cfg,
         move |data: &[T], _| {
+            let v = src.params_ver.load(Relaxed);
+            if v != ver_seen {
+                ver_seen = v;
+                params = src.params.lock().unwrap().clone();
+                dsp.update(&params);
+            }
+
             stereo.clear();
             for fr in data.chunks(ch) {
                 let l = f32::from_sample(fr[0]);
@@ -570,20 +594,27 @@ where
             }
             s48.clear();
             rs_in.process(&stereo, &mut s48);
+            dsp.pre(&mut s48);
 
             proc.clear();
-            if src.denoise_on.load(Relaxed) {
-                let amt = f32::from_bits(src.denoise_amt.load(Relaxed)).clamp(0.0, 1.0);
+            if params.denoise_on {
+                let amt = params.denoise_amount.clamp(0.0, 1.0);
                 for fr in s48.chunks_exact(2) {
                     pend.push((fr[0] + fr[1]) * 0.5 * 32768.0);
                 }
-                let gate_on = src.gate_on.load(Relaxed);
-                let thr = f32::from_bits(src.gate_thr.load(Relaxed));
-                let hold_frames = (f32::from_bits(src.gate_hold.load(Relaxed)) / 10.0).round() as i32;
-                let floor = 10f32.powf(-f32::from_bits(src.gate_depth.load(Relaxed)) / 20.0);
+                let gate_on = params.gate_on;
+                let thr = params.gate_threshold;
+                let hold_frames = (params.gate_hold_ms / 10.0).round() as i32;
+                let floor = 10f32.powf(-params.gate_depth_db / 20.0);
+                let g_attack = smooth_coef(params.gate_attack_ms);
+                let g_release = smooth_coef(params.gate_release_ms);
+                let strong = params.denoise_strong;
                 while pend.len() >= DN_FRAME {
                     let vad = dn.process_frame(&mut frame_out, &pend[..DN_FRAME]);
                     src.vad.store(vad.to_bits(), Relaxed);
+                    if strong {
+                        dn2.process_frame(&mut frame2, &frame_out);
+                    }
                     let target = if gate_on {
                         if vad >= thr {
                             hold_left = hold_frames;
@@ -595,10 +626,10 @@ where
                         1.0
                     };
                     for i in 0..DN_FRAME {
-                        let coef = if target > gain { GATE_ATTACK } else { GATE_RELEASE };
+                        let coef = if target > gain { g_attack } else { g_release };
                         gain += (target - gain) * coef;
                         let dry = pend[i] / 32768.0;
-                        let wet = frame_out[i] / 32768.0;
+                        let wet = (if strong { frame2[i] } else { frame_out[i] }) / 32768.0;
                         let v = (dry * (1.0 - amt) + wet * amt) * gain;
                         proc.push(v);
                         proc.push(v);
@@ -610,6 +641,9 @@ where
                 src.vad.store(0, Relaxed);
                 proc.extend_from_slice(&s48);
             }
+
+            dsp.post(&mut proc);
+            src.comp_gr.store(dsp.gr_db.to_bits(), Relaxed);
 
             out.clear();
             rs_out.process(&proc, &mut out);
@@ -628,7 +662,10 @@ struct OutRt {
 
 struct MicRt {
     _stream: Stream,
+    /// Имя устройства
     name: String,
+    /// Часть имени из списка микрофонов, по которой устройство выбрано
+    pat: String,
 }
 
 struct AppRt {
@@ -707,14 +744,7 @@ impl Engine {
     }
 
     fn apply(&mut self, cfg: Config) {
-        self.shared.mic.set(cfg.mic_volume, cfg.mic_delay_ms, !cfg.mic_muted);
         self.shared.pad.set_master(cfg.pad_volume);
-        self.shared.mic.denoise_on.store(cfg.denoise_on, Relaxed);
-        self.shared.mic.denoise_amt.store(cfg.denoise_amount.to_bits(), Relaxed);
-        self.shared.mic.gate_on.store(cfg.gate_on, Relaxed);
-        self.shared.mic.gate_thr.store(cfg.gate_threshold.to_bits(), Relaxed);
-        self.shared.mic.gate_hold.store(cfg.gate_hold_ms.to_bits(), Relaxed);
-        self.shared.mic.gate_depth.store(cfg.gate_depth_db.to_bits(), Relaxed);
 
         self.apps.retain(|a| cfg.apps.iter().any(|c| c.exe.eq_ignore_ascii_case(&a.exe)));
         for c in &cfg.apps {
@@ -743,7 +773,22 @@ impl Engine {
         *self.shared.apps.lock().unwrap() = ordered;
 
         self.cfg = cfg;
+        self.push_mic_params();
         self.scan_now = true;
+    }
+
+    /// Передать аудиопотоку настройки того микрофона, который сейчас используется.
+    fn push_mic_params(&self) {
+        let idx = self.mic.as_ref().and_then(|m| self.cfg.mics.iter().position(|c| c.name == m.pat));
+        let mc = idx
+            .and_then(|i| self.cfg.mics.get(i))
+            .or_else(|| self.cfg.mics.iter().find(|m| m.enabled))
+            .or_else(|| self.cfg.mics.first());
+        if let Some(mc) = mc {
+            self.shared.mic.set(mc.volume, mc.delay_ms, !mc.muted);
+            self.shared.mic.set_params(MicParams::from(mc));
+        }
+        self.shared.info.lock().unwrap().active_mic_idx = if self.mic.is_some() { idx } else { None };
     }
 
     fn drop_inputs(&mut self) {
@@ -794,6 +839,7 @@ impl Engine {
             info.out_status = "Остановлено".into();
             info.monitor_status.clear();
             info.active_mic.clear();
+            info.active_mic_idx = None;
             return;
         }
 
@@ -934,22 +980,23 @@ impl Engine {
         if self.mic_err.swap(false, Relaxed) {
             self.mic = None;
         }
-        let mut want = None;
-        for pat in &self.cfg.mics {
-            if let Some(x) = find_dev(host.input_devices().ok(), pat) {
-                want = Some(x);
-                break;
-            }
-        }
-        // Список пуст — берём микрофон Windows по умолчанию (кроме кабеля вывода, чтобы не зациклить звук)
-        if want.is_none() && self.cfg.mics.iter().all(|m| m.trim().is_empty()) {
-            if let Some(d) = host.default_input_device() {
-                if let Ok(n) = d.name() {
-                    let out = self.cfg.output.trim().to_lowercase();
-                    if out.is_empty() || !n.to_lowercase().contains(&out) {
-                        want = Some((d, n));
+        let out_pat = self.cfg.output.trim().to_lowercase();
+        // устройство, его имя и часть имени из списка (по ней находятся настройки микрофона)
+        let mut want: Option<(cpal::Device, String, String)> = None;
+        for m in self.cfg.mics.iter().filter(|m| m.enabled) {
+            if m.name.trim().is_empty() {
+                // запись «по умолчанию»: микрофон Windows, кроме кабеля вывода (чтобы не зациклить звук)
+                if let Some(d) = host.default_input_device() {
+                    if let Ok(n) = d.name() {
+                        if out_pat.is_empty() || !n.to_lowercase().contains(&out_pat) {
+                            want = Some((d, n, m.name.clone()));
+                            break;
+                        }
                     }
                 }
+            } else if let Some((d, n)) = find_dev(host.input_devices().ok(), &m.name) {
+                want = Some((d, n, m.name.clone()));
+                break;
             }
         }
         match want {
@@ -958,11 +1005,11 @@ impl Engine {
                 *self.shared.mic.status.lock().unwrap() = "микрофон не найден".into();
                 self.shared.info.lock().unwrap().active_mic.clear();
             }
-            Some((dev, name)) => {
+            Some((dev, name, pat)) => {
                 let same = self.mic.as_ref().map(|m| m.name == name).unwrap_or(false);
                 if !same {
                     self.mic = None;
-                    match start_mic(&dev, &name, out_rate, self.shared.mic.clone(), self.mic_err.clone()) {
+                    match start_mic(&dev, &name, &pat, out_rate, self.shared.mic.clone(), self.mic_err.clone()) {
                         Ok(m) => {
                             *self.shared.mic.status.lock().unwrap() = format!("активен: {}", m.name);
                             self.shared.info.lock().unwrap().active_mic = m.name.clone();
@@ -973,9 +1020,12 @@ impl Engine {
                             self.shared.info.lock().unwrap().active_mic.clear();
                         }
                     }
+                } else if let Some(m) = self.mic.as_mut() {
+                    m.pat = pat;
                 }
             }
         }
+        self.push_mic_params();
     }
 
     fn ensure_apps(&mut self, rate: u32) {
@@ -1021,6 +1071,7 @@ impl Engine {
 fn start_mic(
     dev: &cpal::Device,
     name: &str,
+    pat: &str,
     out_rate: u32,
     src: Arc<Source>,
     err: Arc<AtomicBool>,
@@ -1036,5 +1087,5 @@ fn start_mic(
     }
     .map_err(|e| e.to_string())?;
     stream.play().map_err(|e| e.to_string())?;
-    Ok(MicRt { _stream: stream, name: name.to_string() })
+    Ok(MicRt { _stream: stream, name: name.to_string(), pat: pat.to_string() })
 }

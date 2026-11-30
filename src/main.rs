@@ -1,11 +1,12 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod config;
+mod dsp;
 mod engine;
 mod soundpad;
 mod update;
 
-use config::{AppCfg, BindCfg, Config, SoundCfg};
+use config::{AppCfg, BindCfg, Config, MicCfg, SoundCfg};
 use global_hotkey::hotkey::HotKey;
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 use std::collections::HashMap;
@@ -116,6 +117,7 @@ fn main() -> eframe::Result<()> {
 #[derive(Clone, Copy, PartialEq)]
 enum Tab {
     Mixer,
+    Mic,
     Pad,
     Binds,
     Settings,
@@ -162,10 +164,25 @@ impl HotRt {
                 }
                 let snapshot = {
                     let mut c = self.cfg.lock().unwrap();
+                    // действия с микрофоном относятся к тому, который сейчас используется
+                    let active = self.shared.info.lock().unwrap().active_mic_idx.unwrap_or(0);
+                    let mic_idx = active.min(c.mics.len().saturating_sub(1));
                     match name.as_str() {
-                        "toggle_mic_mute" => c.mic_muted = !c.mic_muted,
-                        "toggle_denoise" => c.denoise_on = !c.denoise_on,
-                        "toggle_gate" => c.gate_on = !c.gate_on,
+                        "toggle_mic_mute" => {
+                            if let Some(m) = c.mics.get_mut(mic_idx) {
+                                m.muted = !m.muted;
+                            }
+                        }
+                        "toggle_denoise" => {
+                            if let Some(m) = c.mics.get_mut(mic_idx) {
+                                m.denoise_on = !m.denoise_on;
+                            }
+                        }
+                        "toggle_gate" => {
+                            if let Some(m) = c.mics.get_mut(mic_idx) {
+                                m.gate_on = !m.gate_on;
+                            }
+                        }
                         "toggle_running" => c.running = !c.running,
                         "toggle_monitor" => c.monitor_on = !c.monitor_on,
                         n if n.starts_with("app:") => {
@@ -346,6 +363,7 @@ struct App {
     capture_msg: String,
     preloaded_rate: u32,
     save_at: Option<Instant>,
+    mic_sel: usize,
     upd: Arc<update::Updater>,
     upd_dismissed: String,
     upd_msg: String,
@@ -405,6 +423,7 @@ impl App {
             capture_msg: String::new(),
             preloaded_rate: 0,
             save_at: None,
+            mic_sel: 0,
             upd,
             upd_dismissed: String::new(),
             upd_msg: String::new(),
@@ -578,13 +597,19 @@ impl App {
 
         // ── Вкладки ──
         ui.horizontal(|ui| {
-            for (t, label) in [(Tab::Mixer, "Микшер"), (Tab::Pad, "Soundpad"), (Tab::Binds, "Бинды"), (Tab::Settings, "Настройки")] {
+            for (t, label) in [
+                (Tab::Mixer, "Микшер"),
+                (Tab::Mic, "Микрофон"),
+                (Tab::Pad, "Soundpad"),
+                (Tab::Binds, "Бинды"),
+                (Tab::Settings, "Настройки"),
+            ] {
                 let sel = self.tab == t;
                 let txt = RichText::new(label).size(15.0).strong().color(if sel { Color32::WHITE } else { pal().dim });
                 let btn = egui::Button::new(txt)
                     .fill(if sel { pal().accent } else { pal().card })
                     .rounding(8.0)
-                    .min_size(vec2(96.0, 30.0));
+                    .min_size(vec2(88.0, 30.0));
                 if ui.add(btn).clicked() {
                     self.tab = t;
                 }
@@ -593,6 +618,7 @@ impl App {
         ui.add_space(10.0);
         match self.tab {
             Tab::Mixer => self.ui_mixer(ui),
+            Tab::Mic => self.ui_mic(ui),
             Tab::Pad => self.ui_pad(ui),
             Tab::Binds => self.ui_binds(ui),
             Tab::Settings => self.ui_settings(ui),
@@ -612,109 +638,38 @@ impl App {
             ui.label(RichText::new("Выбор выхода и прослушивание находятся на вкладке «Настройки».").small().color(pal().dim));
         });
 
-        // ── Микрофоны ──
-        card(ui, "Микрофоны · по приоритету", |ui| {
+        // ── Микрофон (кратко) ──
+        card(ui, "Микрофон", |ui| {
             let n = self.cfg.mics.len();
-            let mut swap: Option<(usize, usize)> = None;
-            let mut remove: Option<usize> = None;
-            for i in 0..n {
-                let pat = self.cfg.mics[i].to_lowercase();
-                let connected = !pat.is_empty() && info.in_devices.iter().any(|d| d.to_lowercase().contains(&pat));
-                let active = !pat.is_empty() && info.active_mic.to_lowercase().contains(&pat);
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(format!("{}.", i + 1)).color(pal().dim));
-                    ui.add(TextEdit::singleline(&mut self.cfg.mics[i]).desired_width(200.0));
-                    if icon_btn(ui, Ic::Up) && i > 0 {
-                        swap = Some((i, i - 1));
-                    }
-                    if icon_btn(ui, Ic::Down) && i + 1 < n {
-                        swap = Some((i, i + 1));
-                    }
-                    if icon_btn(ui, Ic::Close) {
-                        remove = Some(i);
-                    }
-                    if active {
-                        status_dot(ui, GREEN, "в работе", true);
-                    } else if connected {
-                        status_dot(ui, pal().accent_light, "подключён", true);
-                    } else {
-                        status_dot(ui, pal().dim, "нет", false);
-                    }
-                });
-            }
-            if let Some((a, b)) = swap {
-                self.cfg.mics.swap(a, b);
-            }
-            if let Some(i) = remove {
-                self.cfg.mics.remove(i);
-            }
+            let idx = info
+                .active_mic_idx
+                .filter(|&i| i < n)
+                .unwrap_or_else(|| self.cfg.mics.iter().position(|m| m.enabled).unwrap_or(0));
+            let title = self.cfg.mics[idx].title();
             ui.horizontal(|ui| {
-                egui::ComboBox::from_id_salt("mic_add").selected_text("Добавить из подключённых…").show_ui(ui, |ui| {
-                    for d in &info.in_devices {
-                        if d.to_lowercase().contains("line") {
-                            continue;
-                        }
-                        if ui.selectable_label(false, d).clicked() {
-                            self.cfg.mics.push(d.clone());
-                        }
-                    }
-                });
-                if ui.small_button("+ пустая строка").clicked() {
-                    self.cfg.mics.push(String::new());
+                if info.active_mic_idx == Some(idx) {
+                    status_dot(ui, GREEN, &format!("в работе: {title}"), true);
+                } else {
+                    status_dot(ui, pal().dim, "микрофон не найден", false);
                 }
-            });
-            ui.add_space(4.0);
-            sliders(ui, &mut self.cfg.mic_volume, &mut self.cfg.mic_delay_ms);
-            ui.horizontal(|ui| {
-                ui.checkbox(&mut self.cfg.denoise_on, "Шумоподавление");
-                ui.add_enabled(
-                    self.cfg.denoise_on,
-                    egui::Slider::new(&mut self.cfg.denoise_amount, 0.0..=1.0)
-                        .text("сила")
-                        .custom_formatter(|v, _| format!("{:.0}%", v * 100.0))
-                        .custom_parser(|s| s.trim().trim_end_matches('%').parse::<f64>().ok().map(|x| x / 100.0)),
-                );
-            });
-            ui.label(
-                RichText::new("Убирает фоновый шум и стук клавиш (RNNoise). Добавляет ~10 мс к задержке микрофона.")
-                    .small()
-                    .color(pal().dim),
-            );
-            if self.cfg.denoise_on {
-                egui::CollapsingHeader::new(RichText::new("Настройки шумоподавления").color(pal().accent_light)).show(ui, |ui| {
-                    ui.checkbox(&mut self.cfg.gate_on, "Гейт по голосу: глушить микрофон, пока вы молчите");
-                    ui.add_enabled_ui(self.cfg.gate_on, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.label("Порог голоса");
-                            ui.add(
-                                egui::Slider::new(&mut self.cfg.gate_threshold, 0.05..=0.95)
-                                    .custom_formatter(|v, _| format!("{:.0}%", v * 100.0))
-                                    .custom_parser(|s| s.trim().trim_end_matches('%').parse::<f64>().ok().map(|x| x / 100.0)),
-                            );
-                        });
-                        ui.horizontal(|ui| {
-                            ui.label("Удержание");
-                            ui.add(egui::Slider::new(&mut self.cfg.gate_hold_ms, 0.0..=600.0).suffix(" мс").step_by(10.0));
-                        });
-                        ui.horizontal(|ui| {
-                            ui.label("Глубина подавления");
-                            ui.add(egui::Slider::new(&mut self.cfg.gate_depth_db, 6.0..=80.0).suffix(" дБ").step_by(1.0));
-                        });
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("Голос сейчас").small().color(pal().dim));
-                        vad_bar(ui, shared.mic.vad_level(), self.cfg.gate_threshold, ui.available_width());
-                    });
-                    ui.label(
-                        RichText::new("Жёлтая черта — порог. Пока полоса ниже неё, гейт закрыт. Подберите порог так, чтобы при разговоре полоса уверенно заходила за черту.")
-                            .small()
-                            .color(pal().dim),
-                    );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.button("Настроить…").clicked() {
+                        self.mic_sel = idx;
+                        self.tab = Tab::Mic;
+                    }
                 });
-            }
+            });
+            let m = &mut self.cfg.mics[idx];
+            sliders(ui, &mut m.volume, &mut m.delay_ms);
+            ui.checkbox(&mut m.muted, "Микрофон выключен (mute)");
             ui.horizontal(|ui| {
                 meter(ui, shared.mic.level(), ui.available_width());
             });
+            ui.label(
+                RichText::new("Шумоподавление, фильтры, эквалайзер и компрессор настраиваются на вкладке «Микрофон».")
+                    .small()
+                    .color(pal().dim),
+            );
         });
 
         // ── Приложения ──
@@ -1170,6 +1125,275 @@ impl App {
                 });
             }
             _ => {}
+        }
+    }
+
+    /// Вкладка «Микрофон»: список микрофонов-кнопок и настройки выбранного.
+    fn ui_mic(&mut self, ui: &mut egui::Ui) {
+        let info = self.shared.info.lock().unwrap().clone();
+        let shared = self.shared.clone();
+        let n = self.cfg.mics.len();
+        if n == 0 {
+            return;
+        }
+        if self.mic_sel >= n {
+            self.mic_sel = n - 1;
+        }
+        let sel = self.mic_sel;
+        let is_active = info.active_mic_idx == Some(sel);
+
+        // ── список микрофонов ──
+        card(ui, "Микрофоны · по приоритету", |ui| {
+            ui.label(
+                RichText::new(
+                    "Используется первый включённый и подключённый микрофон из списка. Нажмите на микрофон, чтобы настроить его: у каждого свои громкость, фильтры, шумоподавление и обработка.",
+                )
+                .small()
+                .color(pal().dim),
+            );
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                for i in 0..n {
+                    let (title, name, enabled) = {
+                        let m = &self.cfg.mics[i];
+                        (m.title(), m.name.trim().to_lowercase(), m.enabled)
+                    };
+                    let connected = name.is_empty() || info.in_devices.iter().any(|d| d.to_lowercase().contains(&name));
+                    let active = info.active_mic_idx == Some(i);
+                    let (col, filled) = if active {
+                        (GREEN, true)
+                    } else if connected {
+                        (pal().accent_light, true)
+                    } else {
+                        (pal().dim, false)
+                    };
+                    let is_sel = sel == i;
+                    let text_col = if is_sel {
+                        Color32::WHITE
+                    } else if enabled {
+                        Color32::from_rgb(210, 210, 225)
+                    } else {
+                        pal().dim
+                    };
+                    let btn = egui::Button::new(RichText::new(format!("{}. {}", i + 1, title)).color(text_col))
+                        .fill(if is_sel { pal().accent } else { Color32::from_rgb(38, 38, 52) })
+                        .rounding(8.0);
+                    ui.horizontal(|ui| {
+                        dot(ui, col, filled);
+                        if ui.add(btn).clicked() {
+                            self.mic_sel = i;
+                        }
+                    });
+                }
+            });
+            ui.add_space(4.0);
+            let mut added: Option<MicCfg> = None;
+            egui::ComboBox::from_id_salt("mic_add").selected_text("+ Добавить микрофон").show_ui(ui, |ui| {
+                if ui.selectable_label(false, "Микрофон Windows по умолчанию").clicked() {
+                    added = Some(MicCfg::default());
+                }
+                for d in &info.in_devices {
+                    if d.to_lowercase().contains("line") {
+                        continue;
+                    }
+                    if ui.selectable_label(false, d.as_str()).clicked() {
+                        added = Some(MicCfg { name: d.clone(), ..Default::default() });
+                    }
+                }
+            });
+            if let Some(m) = added {
+                self.cfg.mics.push(m);
+                self.mic_sel = self.cfg.mics.len() - 1;
+            }
+        });
+
+        // ── выбранный микрофон: порядок, имя ──
+        let title = self.cfg.mics[sel].title();
+        let mut remove = false;
+        let mut shift: Option<isize> = None;
+        card(ui, &title, |ui| {
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut self.cfg.mics[sel].enabled, "Включён");
+                if is_active {
+                    status_dot(ui, GREEN, "в работе", true);
+                } else {
+                    status_dot(ui, pal().dim, "не используется", false);
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if n > 1 && icon_btn(ui, Ic::Close) {
+                        remove = true;
+                    }
+                    if sel + 1 < n && icon_btn(ui, Ic::Down) {
+                        shift = Some(1);
+                    }
+                    if sel > 0 && icon_btn(ui, Ic::Up) {
+                        shift = Some(-1);
+                    }
+                });
+            });
+            ui.horizontal(|ui| {
+                ui.label("Название");
+                ui.add(
+                    TextEdit::singleline(&mut self.cfg.mics[sel].label)
+                        .hint_text("необязательно")
+                        .desired_width(200.0),
+                );
+            });
+            ui.horizontal(|ui| {
+                ui.label("Устройство");
+                ui.add(
+                    TextEdit::singleline(&mut self.cfg.mics[sel].name)
+                        .hint_text("часть имени, пусто — по умолчанию")
+                        .desired_width(240.0),
+                );
+            });
+            if self.cfg.mics[sel].name.trim().is_empty() {
+                ui.label(
+                    RichText::new("Пустое имя: микрофон Windows по умолчанию (устройство с кабелем вывода пропускается, чтобы звук не зациклился).")
+                        .small()
+                        .color(pal().dim),
+                );
+            }
+            if !is_active {
+                ui.label(
+                    RichText::new("Сейчас этот микрофон не используется: настройки применятся, когда он станет активным.")
+                        .small()
+                        .color(pal().dim),
+                );
+            }
+        });
+        if remove {
+            self.cfg.mics.remove(sel);
+            self.mic_sel = sel.min(self.cfg.mics.len().saturating_sub(1));
+            return;
+        }
+        if let Some(d) = shift {
+            let other = (sel as isize + d) as usize;
+            self.cfg.mics.swap(sel, other);
+            self.mic_sel = other;
+            return;
+        }
+
+        // ── уровень ──
+        card(ui, "Уровень", |ui| {
+            let m = &mut self.cfg.mics[sel];
+            sliders(ui, &mut m.volume, &mut m.delay_ms);
+            slider_row(ui, "Усиление на входе", &mut m.input_gain_db, -20.0..=30.0, " дБ", 0.5);
+            ui.checkbox(&mut m.muted, "Микрофон выключен (mute)");
+            if is_active {
+                ui.horizontal(|ui| {
+                    meter(ui, shared.mic.level(), ui.available_width());
+                });
+            }
+        });
+
+        // ── фильтры ──
+        card(ui, "Фильтры", |ui| {
+            let m = &mut self.cfg.mics[sel];
+            ui.checkbox(&mut m.invert_phase, "Инвертировать фазу");
+            ui.checkbox(&mut m.mono, "Слить в моно");
+            ui.checkbox(&mut m.hpf_on, "Фильтр низких частот (убирает гул и «бубнёж»)");
+            ui.add_enabled_ui(m.hpf_on, |ui| {
+                slider_row(ui, "Частота среза", &mut m.hpf_hz, 20.0..=400.0, " Гц", 5.0);
+                ui.checkbox(&mut m.hpf_steep, "Круче (24 дБ на октаву вместо 12)");
+            });
+        });
+
+        // ── шумоподавление ──
+        card(ui, "Шумоподавление · RNNoise", |ui| {
+            let m = &mut self.cfg.mics[sel];
+            ui.checkbox(&mut m.denoise_on, "Шумоподавление");
+            ui.add_enabled_ui(m.denoise_on, |ui| {
+                pct_row(ui, "Сила", &mut m.denoise_amount, 0.0..=1.0);
+                ui.checkbox(&mut m.denoise_strong, "Усиленное: два прохода подряд (сильнее давит шум)");
+                ui.label(
+                    RichText::new("Убирает фоновый шум, шум вентиляторов и стук клавиш. Добавляет ~10 мс к задержке микрофона.")
+                        .small()
+                        .color(pal().dim),
+                );
+                ui.add_space(4.0);
+                ui.checkbox(&mut m.gate_on, "Гейт по голосу: глушить микрофон, пока вы молчите");
+                ui.add_enabled_ui(m.gate_on, |ui| {
+                    pct_row(ui, "Порог голоса", &mut m.gate_threshold, 0.05..=0.95);
+                    slider_row(ui, "Удержание", &mut m.gate_hold_ms, 0.0..=600.0, " мс", 10.0);
+                    slider_row(ui, "Глубина подавления", &mut m.gate_depth_db, 6.0..=80.0, " дБ", 1.0);
+                    slider_row(ui, "Скорость открытия", &mut m.gate_attack_ms, 1.0..=50.0, " мс", 1.0);
+                    slider_row(ui, "Скорость закрытия", &mut m.gate_release_ms, 10.0..=500.0, " мс", 5.0);
+                });
+                if is_active {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Голос сейчас").small().color(pal().dim));
+                        vad_bar(ui, shared.mic.vad_level(), m.gate_threshold, ui.available_width());
+                    });
+                    ui.label(
+                        RichText::new("Жёлтая черта — порог. Пока полоса ниже неё, гейт закрыт. Подберите порог так, чтобы при разговоре полоса уверенно заходила за черту.")
+                            .small()
+                            .color(pal().dim),
+                    );
+                }
+            });
+        });
+
+        // ── гейт по уровню ──
+        card(ui, "Гейт по уровню", |ui| {
+            let m = &mut self.cfg.mics[sel];
+            ui.checkbox(&mut m.lgate_on, "Глушить микрофон, пока сигнал тише порога");
+            ui.add_enabled_ui(m.lgate_on, |ui| {
+                slider_row(ui, "Порог", &mut m.lgate_threshold_db, -70.0..=-10.0, " дБ", 1.0);
+                slider_row(ui, "Удержание", &mut m.lgate_hold_ms, 0.0..=1000.0, " мс", 10.0);
+                slider_row(ui, "Глубина подавления", &mut m.lgate_depth_db, 6.0..=80.0, " дБ", 1.0);
+            });
+            ui.label(
+                RichText::new("Работает и без шумоподавления: по громкости, а не по распознаванию голоса.")
+                    .small()
+                    .color(pal().dim),
+            );
+        });
+
+        // ── эквалайзер ──
+        card(ui, "Эквалайзер", |ui| {
+            let m = &mut self.cfg.mics[sel];
+            ui.checkbox(&mut m.eq_on, "Трёхполосный эквалайзер");
+            ui.add_enabled_ui(m.eq_on, |ui| {
+                slider_row(ui, "Низкие (200 Гц)", &mut m.eq_low_db, -12.0..=12.0, " дБ", 0.5);
+                slider_row(ui, "Средние (1,5 кГц)", &mut m.eq_mid_db, -12.0..=12.0, " дБ", 0.5);
+                slider_row(ui, "Высокие (6 кГц)", &mut m.eq_high_db, -12.0..=12.0, " дБ", 0.5);
+                if ui.small_button("Сбросить полосы").clicked() {
+                    m.eq_low_db = 0.0;
+                    m.eq_mid_db = 0.0;
+                    m.eq_high_db = 0.0;
+                }
+            });
+        });
+
+        // ── компрессор ──
+        card(ui, "Компрессор", |ui| {
+            let m = &mut self.cfg.mics[sel];
+            ui.checkbox(&mut m.comp_on, "Выравнивать громкость (компрессор)");
+            ui.add_enabled_ui(m.comp_on, |ui| {
+                slider_row(ui, "Порог", &mut m.comp_threshold_db, -60.0..=0.0, " дБ", 1.0);
+                slider_row(ui, "Степень сжатия", &mut m.comp_ratio, 1.0..=20.0, " : 1", 0.5);
+                slider_row(ui, "Атака", &mut m.comp_attack_ms, 1.0..=100.0, " мс", 1.0);
+                slider_row(ui, "Восстановление", &mut m.comp_release_ms, 10.0..=1000.0, " мс", 10.0);
+                slider_row(ui, "Компенсация громкости", &mut m.comp_makeup_db, 0.0..=24.0, " дБ", 0.5);
+                if is_active {
+                    ui.label(
+                        RichText::new(format!("Сейчас сжимает на {:.1} дБ", shared.mic.comp_gr_db()))
+                            .small()
+                            .color(pal().accent_light),
+                    );
+                }
+            });
+        });
+
+        ui.add_space(4.0);
+        if ui.button("Сбросить настройки этого микрофона").clicked() {
+            let m = &mut self.cfg.mics[sel];
+            let (name, label, enabled) = (m.name.clone(), m.label.clone(), m.enabled);
+            *m = MicCfg::default();
+            m.name = name;
+            m.label = label;
+            m.enabled = enabled;
         }
     }
 
@@ -1636,6 +1860,36 @@ fn meter(ui: &mut egui::Ui, level: f32, width: f32) {
     fill.set_width(rect.width() * l);
     let col = if l > 0.9 { RED } else if l > 0.7 { YELLOW } else { GREEN };
     p.rect_filled(fill, 4.0, col);
+}
+
+/// Строка с ползунком: подпись, значение, единицы.
+fn slider_row(ui: &mut egui::Ui, label: &str, v: &mut f32, range: std::ops::RangeInclusive<f32>, suffix: &str, step: f64) {
+    ui.horizontal(|ui| {
+        ui.label(label);
+        ui.add(egui::Slider::new(v, range).suffix(suffix).step_by(step).max_decimals(1));
+    });
+}
+
+/// Строка с ползунком в процентах.
+fn pct_row(ui: &mut egui::Ui, label: &str, v: &mut f32, range: std::ops::RangeInclusive<f32>) {
+    ui.horizontal(|ui| {
+        ui.label(label);
+        ui.add(
+            egui::Slider::new(v, range)
+                .custom_formatter(|x, _| format!("{:.0}%", x * 100.0))
+                .custom_parser(|s| s.trim().trim_end_matches('%').parse::<f64>().ok().map(|x| x / 100.0)),
+        );
+    });
+}
+
+/// Маленький цветной кружок статуса.
+fn dot(ui: &mut egui::Ui, color: Color32, filled: bool) {
+    let (r, _) = ui.allocate_exact_size(vec2(10.0, 10.0), Sense::hover());
+    if filled {
+        ui.painter().circle_filled(r.center(), 4.0, color);
+    } else {
+        ui.painter().circle_stroke(r.center(), 3.5, Stroke::new(1.3_f32, color));
+    }
 }
 
 fn sliders(ui: &mut egui::Ui, volume: &mut f32, delay: &mut f32) {

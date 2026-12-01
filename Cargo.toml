@@ -1,6 +1,6 @@
 [package]
 name = "voice-mixer"
-version = "0.6.0"
+version = "0.7.0"
 edition = "2021"
 
 [dependencies]
@@ -19,6 +19,7 @@ ureq = { version = "2", default-features = false, features = ["native-tls"] }
 native-tls = "0.2"
 serde_json = "1"
 sha2 = "0.10"
+wry = "0.50"
 image = { version = "0.25", default-features = false, features = ["png"] }
 symphonia = { version = "0.5", features = ["mp3", "aac", "wav", "ogg", "vorbis", "flac", "pcm", "isomp4"] }
 

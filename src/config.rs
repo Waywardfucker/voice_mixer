@@ -322,23 +322,48 @@ impl Config {
     }
 
     pub fn load() -> Self {
-        std::fs::read_to_string(Self::path())
-            .ok()
-            .and_then(|s| Self::parse(&s).ok())
-            .unwrap_or_default()
-            .normalize()
+        let path = Self::path();
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            return Self::default().normalize();
+        };
+        match Self::parse_ex(&text) {
+            Ok((cfg, migrated)) => {
+                if migrated {
+                    // конфиг старого формата: оставляем копию на случай отката на прежнюю версию
+                    let bak = path.with_extension("toml.bak");
+                    if !bak.exists() {
+                        let _ = std::fs::write(&bak, &text);
+                    }
+                }
+                cfg.normalize()
+            }
+            Err(_) => {
+                // файл не удалось прочитать: сохраняем его копию, прежде чем он будет перезаписан настройками по умолчанию
+                let bad = path.with_extension("toml.bad");
+                if !bad.exists() {
+                    let _ = std::fs::write(&bad, &text);
+                }
+                Self::default().normalize()
+            }
+        }
     }
 
     fn parse(s: &str) -> Result<Config, String> {
+        Self::parse_ex(s).map(|(c, _)| c)
+    }
+
+    /// Разобрать конфиг. Вторым значением возвращается, был ли он в старом формате (с переносом настроек).
+    fn parse_ex(s: &str) -> Result<(Config, bool), String> {
         let mut c: Config = toml::from_str(s).map_err(|e| e.to_string())?;
         let legacy: LegacyMic = toml::from_str(s).unwrap_or_default();
+        let migrated = c.mics.is_empty() || c.mics.iter().any(|m| m.legacy);
         if c.mics.is_empty() {
             c.mics.push(MicCfg { legacy: true, ..Default::default() });
         }
         for m in c.mics.iter_mut().filter(|m| m.legacy) {
             legacy.apply(m);
         }
-        Ok(c)
+        Ok((c, migrated))
     }
 
     /// Назначить уникальные id звукам без номера (старые конфиги) или с повторяющимся номером.

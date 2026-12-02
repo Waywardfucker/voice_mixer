@@ -398,6 +398,10 @@ struct App {
     hk_map: Arc<Mutex<HashMap<u32, Act>>>,
     hk_regs: Vec<HotKey>,
     hk_sig: String,
+    hk_dirty: bool,
+    hk_paused: bool,
+    cfg_prev: Config,
+    widgets_hidden_since: Option<Instant>,
     hk_msgs: Vec<String>,
     capture: Option<Target>,
     capture_msg: String,
@@ -439,6 +443,7 @@ impl App {
     }
 
     fn new(ctx: &egui::Context, cfg: Config, tx: Sender<Config>, shared: Arc<Shared>) -> Self {
+        let cfg_prev = cfg.clone();
         let shared_cfg = Arc::new(Mutex::new(cfg.clone()));
         let _ = SHARED_CFG.set(shared_cfg.clone());
         let dirty = Arc::new(AtomicBool::new(false));
@@ -467,6 +472,10 @@ impl App {
             hk_map,
             hk_regs: Vec::new(),
             hk_sig: String::from("~init"),
+            hk_dirty: false,
+            hk_paused: false,
+            cfg_prev,
+            widgets_hidden_since: None,
             hk_msgs: Vec::new(),
             capture: None,
             capture_msg: String::new(),
@@ -2000,6 +2009,7 @@ impl eframe::App for App {
         // изменения, сделанные горячими клавишами
         if self.dirty.swap(false, Ordering::Relaxed) {
             self.cfg = self.shared_cfg.lock().unwrap().clone();
+            self.cfg_prev = self.cfg.clone();
         }
         self.handle_capture(ctx);
 
@@ -2048,7 +2058,6 @@ impl eframe::App for App {
             }
         }
         self.widget_rects = [None, None];
-        let before = self.cfg.clone();
         if visible {
             egui::CentralPanel::default()
                 .frame(egui::Frame::none().fill(pal().bg).inner_margin(16.0))
@@ -2073,25 +2082,47 @@ impl eframe::App for App {
                 w.place(i, r, ppp);
             }
         }
-        if self.cfg != before {
+        // Изменения сравниваются с копией, сохранённой после прошлого изменения (а не с клоном на каждый кадр).
+        // Так замечаются и правки до построения интерфейса: перетащенные файлы, назначение бинда.
+        if self.cfg != self.cfg_prev {
             self.save_at = Some(Instant::now() + Duration::from_millis(500));
             let _ = self.tx.send(self.cfg.clone());
             *self.shared_cfg.lock().unwrap() = self.cfg.clone();
-            if self.cfg.theme != before.theme {
+            if self.cfg.theme != self.cfg_prev.theme {
                 set_theme(&self.cfg.theme);
                 apply_style(ctx);
             }
-            if self.cfg.sounds != before.sounds {
+            if self.cfg.sounds != self.cfg_prev.sounds {
                 let paths: Vec<String> = self.cfg.sounds.iter().map(|s| s.path.clone()).collect();
                 self.shared.pad.retain_paths(&paths);
             }
+            // горячие клавиши перерегистрируем, только если изменились сами бинды
+            let sig = signature(&self.cfg);
+            if sig != self.hk_sig {
+                self.hk_sig = sig;
+                self.hk_dirty = true;
+            }
+            self.cfg_prev = self.cfg.clone();
         }
 
-        // горячие клавиши: пока назначаем бинд, все снимаются, чтобы можно было нажать уже занятое сочетание
-        let sig = if self.capture.is_some() { String::from("~capture") } else { signature(&self.cfg) };
-        if sig != self.hk_sig {
-            self.hk_sig = sig.clone();
-            self.sync_hotkeys(sig == "~capture");
+        // пока назначаем бинд, все горячие клавиши сняты, чтобы можно было нажать и уже занятое сочетание
+        let capturing = self.capture.is_some();
+        if self.hk_dirty || capturing != self.hk_paused {
+            self.hk_dirty = false;
+            self.hk_paused = capturing;
+            self.sync_hotkeys(capturing);
+        }
+
+        // встроенные виджеты (WebView2 держит заметную память): выгружаем, если раздел закрыт больше 45 секунд
+        if self.widgets.is_some() && !show_widgets {
+            let since = *self.widgets_hidden_since.get_or_insert_with(Instant::now);
+            if since.elapsed() > Duration::from_secs(45) {
+                self.widgets = None;
+                self.widgets_tried = false;
+                self.widgets_hidden_since = None;
+            }
+        } else {
+            self.widgets_hidden_since = None;
         }
 
         if self.save_at.map_or(false, |t| Instant::now() >= t) {

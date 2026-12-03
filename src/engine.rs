@@ -1,7 +1,8 @@
 //! Аудио-движок: захват микрофона (cpal), захват звука отдельных процессов (WASAPI
 //! process loopback), микширование и вывод в виртуальный кабель (cpal).
 
-use crate::config::Config;
+use crate::config::{Config, VoiceCfg};
+use crate::voice::VoiceFx;
 use crate::dsp::{smooth_coef, MicDsp, MicParams};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, Sample, SampleFormat, SizedSample, Stream, StreamConfig};
@@ -33,6 +34,9 @@ pub struct Source {
     /// Настройки обработки микрофона (для приложений не используются).
     pub params: Mutex<MicParams>,
     params_ver: AtomicU64,
+    /// Выбранный голос (None — смена голоса выключена)
+    voice: Mutex<Option<VoiceCfg>>,
+    voice_ver: AtomicU64,
     /// Текущее сжатие компрессора, дБ (биты f32)
     comp_gr: AtomicU32,
     pub vad: AtomicU32,
@@ -51,6 +55,8 @@ impl Source {
             peak: AtomicU32::new(0),
             params: Mutex::new(MicParams::default()),
             params_ver: AtomicU64::new(0),
+            voice: Mutex::new(None),
+            voice_ver: AtomicU64::new(0),
             comp_gr: AtomicU32::new(0),
             vad: AtomicU32::new(0),
             status: Mutex::new(String::new()),
@@ -63,6 +69,15 @@ impl Source {
         if *cur != p {
             *cur = p;
             self.params_ver.fetch_add(1, Relaxed);
+        }
+    }
+
+    /// Включить голос (или выключить, если None): применится в аудиопотоке на следующем буфере.
+    pub fn set_voice(&self, v: Option<VoiceCfg>) {
+        let mut cur = self.voice.lock().unwrap();
+        if *cur != v {
+            *cur = v;
+            self.voice_ver.fetch_add(1, Relaxed);
         }
     }
 
@@ -566,6 +581,13 @@ where
     let mut params = src.params.lock().unwrap().clone();
     dsp.update(&params);
     let mut ver_seen = src.params_ver.load(Relaxed);
+    let mut voice_fx: Option<VoiceFx> = None;
+    let mut voice_ver_seen = src.voice_ver.load(Relaxed);
+    if let Some(v) = src.voice.lock().unwrap().clone() {
+        let mut fx = VoiceFx::new();
+        fx.update(&v);
+        voice_fx = Some(fx);
+    }
     let mut stereo: Vec<f32> = Vec::new();
     let mut s48: Vec<f32> = Vec::new();
     let mut proc: Vec<f32> = Vec::new();
@@ -583,6 +605,16 @@ where
                 ver_seen = v;
                 params = src.params.lock().unwrap().clone();
                 dsp.update(&params);
+            }
+
+            let vv = src.voice_ver.load(Relaxed);
+            if vv != voice_ver_seen {
+                voice_ver_seen = vv;
+                let v = src.voice.lock().unwrap().clone();
+                match v {
+                    Some(v) => voice_fx.get_or_insert_with(VoiceFx::new).update(&v),
+                    None => voice_fx = None,
+                }
             }
 
             stereo.clear();
@@ -644,6 +676,9 @@ where
 
             dsp.post(&mut proc);
             src.comp_gr.store(dsp.gr_db.to_bits(), Relaxed);
+            if let Some(fx) = voice_fx.as_mut() {
+                fx.process(&mut proc);
+            }
 
             out.clear();
             rs_out.process(&proc, &mut out);
@@ -745,6 +780,8 @@ impl Engine {
 
     fn apply(&mut self, cfg: Config) {
         self.shared.pad.set_master(cfg.pad_volume);
+        let voice = if cfg.voice_enabled { cfg.voices.iter().find(|v| v.id == cfg.voice_active).cloned() } else { None };
+        self.shared.mic.set_voice(voice);
 
         self.apps.retain(|a| cfg.apps.iter().any(|c| c.exe.eq_ignore_ascii_case(&a.exe)));
         for c in &cfg.apps {

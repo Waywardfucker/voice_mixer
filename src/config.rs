@@ -196,6 +196,161 @@ impl LegacyMic {
     }
 }
 
+/// Один голос (пресет смены голоса). Стандартные голоса есть всегда, их можно править и сбросить к значениям по умолчанию.
+#[derive(Serialize, Deserialize, Clone, PartialEq)]
+#[serde(default)]
+pub struct VoiceCfg {
+    /// Стабильный идентификатор («robot», «user-1»)
+    pub id: String,
+    pub name: String,
+    /// Стандартный голос, к значениям которого возвращает «Сбросить» (пусто — нейтральные значения)
+    pub base: String,
+    /// Стандартный голос (нельзя удалить и переименовать)
+    pub builtin: bool,
+    // высота и тембр
+    pub pitch_st: f32,
+    pub autotune: bool,
+    /// Тоника: 0 = До (C) … 11 = Си (B)
+    pub at_key: u8,
+    /// 0 — хроматическая, 1 — мажор, 2 — минор
+    pub at_scale: u8,
+    pub at_speed_ms: f32,
+    pub at_strength: f32,
+    pub vibrato_hz: f32,
+    pub vibrato_cents: f32,
+    pub tone_low_db: f32,
+    pub tone_mid_db: f32,
+    pub tone_high_db: f32,
+    // эффекты
+    pub robot_hz: f32,
+    pub robot_mix: f32,
+    pub comb_ms: f32,
+    pub comb_fb: f32,
+    pub crush_div: f32,
+    pub crush_bits: f32,
+    pub hp_hz: f32,
+    pub lp_hz: f32,
+    pub drive_db: f32,
+    pub trem_hz: f32,
+    pub trem_depth: f32,
+    pub noise_db: f32,
+    pub noise_speaking: bool,
+    pub beeps: bool,
+    // итог
+    pub wet: f32,
+    pub out_db: f32,
+}
+
+impl Default for VoiceCfg {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            name: "Новый голос".into(),
+            base: String::new(),
+            builtin: false,
+            pitch_st: 0.0,
+            autotune: false,
+            at_key: 0,
+            at_scale: 0,
+            at_speed_ms: 25.0,
+            at_strength: 1.0,
+            vibrato_hz: 0.0,
+            vibrato_cents: 0.0,
+            tone_low_db: 0.0,
+            tone_mid_db: 0.0,
+            tone_high_db: 0.0,
+            robot_hz: 0.0,
+            robot_mix: 0.0,
+            comb_ms: 0.0,
+            comb_fb: 0.0,
+            crush_div: 1.0,
+            crush_bits: 16.0,
+            hp_hz: 0.0,
+            lp_hz: 0.0,
+            drive_db: 0.0,
+            trem_hz: 0.0,
+            trem_depth: 0.0,
+            noise_db: -90.0,
+            noise_speaking: true,
+            beeps: false,
+            wet: 1.0,
+            out_db: 0.0,
+        }
+    }
+}
+
+fn std_voice(id: &str, name: &str) -> VoiceCfg {
+    VoiceCfg { id: id.into(), name: name.into(), base: id.into(), builtin: true, ..Default::default() }
+}
+
+/// Стандартные голоса.
+pub fn default_voices() -> Vec<VoiceCfg> {
+    vec![
+        VoiceCfg { autotune: true, at_speed_ms: 12.0, ..std_voice("autotune", "Autotune") },
+        VoiceCfg { pitch_st: -3.5, tone_low_db: 3.0, tone_high_db: -1.5, ..std_voice("male", "Male") },
+        VoiceCfg { pitch_st: 4.0, tone_low_db: -3.0, tone_high_db: 2.5, ..std_voice("female", "Female") },
+        VoiceCfg { pitch_st: 8.0, tone_low_db: -4.0, tone_mid_db: 2.0, tone_high_db: 3.0, ..std_voice("baby", "Baby") },
+        VoiceCfg {
+            hp_hz: 500.0,
+            lp_hz: 3200.0,
+            drive_db: 12.0,
+            tone_mid_db: 4.0,
+            out_db: -3.0,
+            ..std_voice("megaphone", "Megaphone")
+        },
+        VoiceCfg {
+            robot_hz: 60.0,
+            robot_mix: 0.7,
+            comb_ms: 8.0,
+            comb_fb: 0.5,
+            lp_hz: 6000.0,
+            out_db: -2.0,
+            ..std_voice("robot", "Robot")
+        },
+        VoiceCfg {
+            pitch_st: -9.0,
+            tone_low_db: 5.0,
+            tone_high_db: -4.0,
+            lp_hz: 4500.0,
+            drive_db: 6.0,
+            trem_hz: 38.0,
+            trem_depth: 0.35,
+            ..std_voice("monster", "Monster")
+        },
+        VoiceCfg {
+            pitch_st: -1.0,
+            vibrato_hz: 5.2,
+            vibrato_cents: 22.0,
+            trem_hz: 5.2,
+            trem_depth: 0.18,
+            tone_low_db: -2.0,
+            tone_high_db: -3.0,
+            hp_hz: 150.0,
+            lp_hz: 5500.0,
+            noise_db: -46.0,
+            ..std_voice("elder", "Elder")
+        },
+        VoiceCfg {
+            pitch_st: -2.0,
+            hp_hz: 350.0,
+            lp_hz: 3000.0,
+            crush_div: 3.0,
+            crush_bits: 10.0,
+            drive_db: 14.0,
+            tone_mid_db: 3.0,
+            noise_db: -36.0,
+            beeps: true,
+            out_db: -3.0,
+            ..std_voice("metrocop", "Metrocop HL2")
+        },
+    ]
+}
+
+/// Значения стандартного голоса по умолчанию.
+pub fn default_voice(id: &str) -> Option<VoiceCfg> {
+    default_voices().into_iter().find(|v| v.id == id)
+}
+
 /// Звук для Soundpad.
 #[derive(Serialize, Deserialize, Clone, PartialEq)]
 #[serde(default)]
@@ -276,6 +431,11 @@ pub struct Config {
     pub pad_per_page: u32,
     /// Проверять наличие новой версии на GitHub
     pub update_check: bool,
+    /// Смена голоса включена
+    pub voice_enabled: bool,
+    /// Идентификатор выбранного голоса
+    pub voice_active: String,
+    pub voices: Vec<VoiceCfg>,
     /// «ask» — спрашивать перед установкой, «auto» — устанавливать автоматически (только при совпадении контрольной суммы)
     pub update_mode: String,
     pub sounds: Vec<SoundCfg>,
@@ -304,6 +464,9 @@ impl Default for Config {
             pad_view: "Плитки".into(),
             pad_per_page: 24,
             update_check: true,
+            voice_enabled: false,
+            voice_active: "robot".into(),
+            voices: default_voices(),
             update_mode: "ask".into(),
             sounds: vec![],
             binds: vec![],
@@ -370,6 +533,22 @@ impl Config {
     pub fn normalize(mut self) -> Self {
         if self.mics.is_empty() {
             self.mics.push(MicCfg::default());
+        }
+        // стандартные голоса есть всегда (в порядке по умолчанию, перед пользовательскими)
+        let mut front: Vec<VoiceCfg> = Vec::new();
+        for d in default_voices() {
+            match self.voices.iter().position(|v| v.id == d.id) {
+                Some(i) => front.push(self.voices.remove(i)),
+                None => front.push(d),
+            }
+        }
+        for v in front.iter_mut() {
+            v.builtin = true;
+        }
+        front.extend(self.voices.drain(..));
+        self.voices = front;
+        if !self.voices.iter().any(|v| v.id == self.voice_active) {
+            self.voice_active = self.voices.first().map(|v| v.id.clone()).unwrap_or_default();
         }
         let mut used = std::collections::HashSet::new();
         let mut next = self.sounds.iter().map(|s| s.id).max().unwrap_or(0) + 1;

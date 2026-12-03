@@ -6,6 +6,7 @@ mod dsp;
 mod engine;
 mod soundpad;
 mod update;
+mod voice;
 mod webwidgets;
 
 use config::{AppCfg, BindCfg, Config, MicCfg, SoundCfg};
@@ -98,7 +99,7 @@ fn main() -> eframe::Result<()> {
         viewport: egui::ViewportBuilder::default()
             .with_title("Voice Mixer")
             .with_inner_size([660.0, 800.0])
-            .with_min_inner_size([640.0, 480.0])
+            .with_min_inner_size([680.0, 480.0])
             .with_icon(egui::IconData { rgba: icon_rgba(128), width: 128, height: 128 })
             .with_visible(!hidden),
         ..Default::default()
@@ -120,6 +121,7 @@ fn main() -> eframe::Result<()> {
 enum Tab {
     Mixer,
     Mic,
+    Voices,
     Pad,
     Binds,
     Settings,
@@ -195,6 +197,16 @@ impl HotRt {
                             }
                         }
                         "toggle_running" => c.running = !c.running,
+                        "voice_toggle" => c.voice_enabled = !c.voice_enabled,
+                        n if n.starts_with("voice:") => {
+                            let id = n[6..].to_string();
+                            if c.voices.iter().any(|v| v.id == id) {
+                                c.voice_active = id;
+                                c.voice_enabled = true;
+                            } else {
+                                return;
+                            }
+                        }
                         "toggle_monitor" => c.monitor_on = !c.monitor_on,
                         n if n.starts_with("app:") => {
                             let exe = n[4..].to_string();
@@ -264,7 +276,11 @@ fn bind_actions(cfg: &Config) -> Vec<(String, String)> {
         ("toggle_running".into(), "Запустить / остановить микшер".into()),
         ("stop_sounds".into(), "Остановить все звуки Soundpad".into()),
         ("show_window".into(), "Показать окно".into()),
+        ("voice_toggle".into(), "Смена голоса вкл / выкл".into()),
     ];
+    for vc in &cfg.voices {
+        v.push((format!("voice:{}", vc.id), format!("Голос: {}", vc.name)));
+    }
     for a in &cfg.apps {
         let name = if a.label.is_empty() { a.exe.clone() } else { a.label.clone() };
         v.push((format!("app:{}", a.exe), format!("Звук приложения вкл / выкл: {name}")));
@@ -667,6 +683,7 @@ impl App {
             for (t, label) in [
                 (Tab::Mixer, "Микшер"),
                 (Tab::Mic, "Микрофон"),
+                (Tab::Voices, "Голоса"),
                 (Tab::Pad, "Soundpad"),
                 (Tab::Binds, "Бинды"),
                 (Tab::Settings, "Настройки"),
@@ -676,7 +693,7 @@ impl App {
                 let btn = egui::Button::new(txt)
                     .fill(if sel { pal().accent } else { pal().card })
                     .rounding(8.0)
-                    .min_size(vec2(88.0, 30.0));
+                    .min_size(vec2(76.0, 30.0));
                 if ui.add(btn).clicked() {
                     self.tab = t;
                 }
@@ -691,6 +708,7 @@ impl App {
         match self.tab {
             Tab::Mixer => self.ui_mixer(ui),
             Tab::Mic => self.ui_mic(ui),
+            Tab::Voices => self.ui_voices(ui),
             Tab::Pad => self.ui_pad(ui),
             Tab::Binds => self.ui_binds(ui),
             Tab::Settings => self.ui_settings(ui),
@@ -1662,6 +1680,218 @@ impl App {
         }
     }
 
+    /// Сохранить выбранный голос как новый пресет.
+    fn voice_duplicate(&mut self) {
+        let Some(v) = self.cfg.voices.iter().find(|v| v.id == self.cfg.voice_active).cloned() else {
+            return;
+        };
+        let mut n = 1;
+        let mut id = String::new();
+        loop {
+            id = format!("user-{n}");
+            if !self.cfg.voices.iter().any(|x| x.id == id) {
+                break;
+            }
+            n += 1;
+        }
+        let mut c = v;
+        c.id = id.clone();
+        c.name = format!("{} (копия)", c.name);
+        c.builtin = false;
+        self.cfg.voices.push(c);
+        self.cfg.voice_active = id;
+    }
+
+    /// Вернуть значения голоса к стандартным (для пользовательского пресета: к голосу-шаблону или к нейтральным).
+    fn voice_reset(&mut self, idx: usize) {
+        let (id, name, builtin, base) = {
+            let v = &self.cfg.voices[idx];
+            (v.id.clone(), v.name.clone(), v.builtin, v.base.clone())
+        };
+        let key = if base.is_empty() { id.clone() } else { base.clone() };
+        let mut d = config::default_voice(&key).unwrap_or_default();
+        d.id = id;
+        d.name = name;
+        d.builtin = builtin;
+        d.base = base;
+        self.cfg.voices[idx] = d;
+    }
+
+    /// Вкладка «Голоса»: пресеты смены голоса и их настройки.
+    fn ui_voices(&mut self, ui: &mut egui::Ui) {
+        // ── включение и выбор ──
+        card(ui, "Смена голоса", |ui| {
+            ui.checkbox(&mut self.cfg.voice_enabled, "Включить смену голоса");
+            let active_name = self
+                .cfg
+                .voices
+                .iter()
+                .find(|v| v.id == self.cfg.voice_active)
+                .map(|v| v.name.clone())
+                .unwrap_or_default();
+            ui.label(
+                RichText::new(format!(
+                    "Выбран голос: {active_name}. Он применяется к микрофону, который сейчас используется, и добавляет примерно 10–40 мс к задержке. Результат удобно слушать через «Прослушивание» (вкладка «Настройки»)."
+                ))
+                .small()
+                .color(pal().dim),
+            );
+            ui.add_space(4.0);
+            let ids: Vec<(String, String)> = self.cfg.voices.iter().map(|v| (v.id.clone(), v.name.clone())).collect();
+            let enabled = self.cfg.voice_enabled;
+            ui.horizontal_wrapped(|ui| {
+                for (id, name) in &ids {
+                    let active = *id == self.cfg.voice_active;
+                    let (rect, resp) = ui.allocate_exact_size(vec2(118.0, 38.0), Sense::click());
+                    let fill = if active {
+                        if enabled {
+                            pal().accent
+                        } else {
+                            pal().accent.linear_multiply(0.45)
+                        }
+                    } else if resp.hovered() {
+                        Color32::from_rgb(50, 50, 68)
+                    } else {
+                        Color32::from_rgb(38, 38, 52)
+                    };
+                    ui.painter().rect_filled(rect, 10.0, fill);
+                    ui.painter().rect_stroke(
+                        rect,
+                        10.0,
+                        Stroke::new(1.0_f32, if active { pal().accent_light } else { pal().border }),
+                    );
+                    ui.painter().text(
+                        rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        name,
+                        egui::FontId::proportional(14.0),
+                        Color32::WHITE,
+                    );
+                    if active && enabled {
+                        ui.painter().circle_filled(rect.right_top() + vec2(-10.0, 10.0), 4.0, GREEN);
+                    }
+                    if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                        self.cfg.voice_active = id.clone();
+                    }
+                }
+            });
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("Сохранить как новый пресет").clicked() {
+                    self.voice_duplicate();
+                }
+                if ui.button("Сбросить все стандартные голоса").clicked() {
+                    for v in self.cfg.voices.iter_mut().filter(|v| v.builtin) {
+                        if let Some(d) = config::default_voice(&v.id) {
+                            *v = d;
+                        }
+                    }
+                }
+            });
+        });
+
+        let Some(idx) = self.cfg.voices.iter().position(|v| v.id == self.cfg.voice_active) else {
+            return;
+        };
+        let title = format!("Голос · {}", self.cfg.voices[idx].name);
+        let mut reset = false;
+        let mut delete = false;
+        card(ui, &title, |ui| {
+            ui.horizontal(|ui| {
+                if self.cfg.voices[idx].builtin {
+                    ui.label(RichText::new("Стандартный голос").small().color(pal().dim));
+                } else {
+                    ui.label("Название");
+                    ui.add(TextEdit::singleline(&mut self.cfg.voices[idx].name).desired_width(180.0));
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if !self.cfg.voices[idx].builtin && ui.button("Удалить").clicked() {
+                        delete = true;
+                    }
+                    if ui.button("Сбросить значения").clicked() {
+                        reset = true;
+                    }
+                });
+            });
+        });
+
+        card(ui, "Высота и тембр", |ui| {
+            let v = &mut self.cfg.voices[idx];
+            slider_row(ui, "Высота голоса", &mut v.pitch_st, -24.0..=24.0, " полутонов", 0.5);
+            slider_row(ui, "Вибрато, частота", &mut v.vibrato_hz, 0.0..=12.0, " Гц", 0.1);
+            slider_row(ui, "Вибрато, глубина", &mut v.vibrato_cents, 0.0..=100.0, " цент", 1.0);
+            slider_row(ui, "Низкие (200 Гц)", &mut v.tone_low_db, -12.0..=12.0, " дБ", 0.5);
+            slider_row(ui, "Средние (1,5 кГц)", &mut v.tone_mid_db, -12.0..=12.0, " дБ", 0.5);
+            slider_row(ui, "Высокие (6 кГц)", &mut v.tone_high_db, -12.0..=12.0, " дБ", 0.5);
+        });
+
+        card(ui, "Автотюн", |ui| {
+            let v = &mut self.cfg.voices[idx];
+            ui.checkbox(&mut v.autotune, "Подтягивать голос к нотам выбранного строя");
+            ui.add_enabled_ui(v.autotune, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("Тональность");
+                    egui::ComboBox::from_id_salt("at_key")
+                        .width(60.0)
+                        .selected_text(NOTE_NAMES[v.at_key as usize % 12])
+                        .show_ui(ui, |ui| {
+                            for (i, k) in NOTE_NAMES.iter().enumerate() {
+                                ui.selectable_value(&mut v.at_key, i as u8, *k);
+                            }
+                        });
+                    ui.label("Лад");
+                    egui::ComboBox::from_id_salt("at_scale")
+                        .width(130.0)
+                        .selected_text(SCALE_NAMES[(v.at_scale as usize).min(2)])
+                        .show_ui(ui, |ui| {
+                            for (i, k) in SCALE_NAMES.iter().enumerate() {
+                                ui.selectable_value(&mut v.at_scale, i as u8, *k);
+                            }
+                        });
+                });
+                slider_row(ui, "Скорость подстройки", &mut v.at_speed_ms, 1.0..=200.0, " мс", 1.0);
+                pct_row(ui, "Сила", &mut v.at_strength, 0.0..=1.0);
+                ui.label(
+                    RichText::new("Чем меньше скорость, тем «роботизированнее» звучит автотюн. Лучше всего работает на пении и протяжных звуках.")
+                        .small()
+                        .color(pal().dim),
+                );
+            });
+        });
+
+        card(ui, "Эффекты", |ui| {
+            let v = &mut self.cfg.voices[idx];
+            slider_row(ui, "Робот, частота (0 — выкл)", &mut v.robot_hz, 0.0..=300.0, " Гц", 1.0);
+            pct_row(ui, "Робот, сила", &mut v.robot_mix, 0.0..=1.0);
+            slider_row(ui, "Металл, задержка (0 — выкл)", &mut v.comb_ms, 0.0..=20.0, " мс", 0.5);
+            pct_row(ui, "Металл, отзвук", &mut v.comb_fb, 0.0..=0.9);
+            slider_row(ui, "Огрубление, частота (1 — выкл)", &mut v.crush_div, 1.0..=16.0, " ×", 1.0);
+            slider_row(ui, "Огрубление, разрядность (16 — выкл)", &mut v.crush_bits, 4.0..=16.0, " бит", 1.0);
+            slider_row(ui, "Срез низов (0 — выкл)", &mut v.hp_hz, 0.0..=1000.0, " Гц", 10.0);
+            slider_row(ui, "Срез верхов (0 — выкл)", &mut v.lp_hz, 0.0..=12000.0, " Гц", 100.0);
+            slider_row(ui, "Искажение", &mut v.drive_db, 0.0..=40.0, " дБ", 0.5);
+            slider_row(ui, "Тремоло, частота", &mut v.trem_hz, 0.0..=60.0, " Гц", 0.5);
+            pct_row(ui, "Тремоло, глубина", &mut v.trem_depth, 0.0..=1.0);
+            slider_row(ui, "Шум (−90 — выкл)", &mut v.noise_db, -90.0..=-20.0, " дБ", 1.0);
+            ui.checkbox(&mut v.noise_speaking, "Шум только пока вы говорите");
+            ui.checkbox(&mut v.beeps, "Сигналы рации в начале и в конце фразы");
+        });
+
+        card(ui, "Итог", |ui| {
+            let v = &mut self.cfg.voices[idx];
+            pct_row(ui, "Эффект / исходный голос", &mut v.wet, 0.0..=1.0);
+            slider_row(ui, "Громкость голоса", &mut v.out_db, -24.0..=12.0, " дБ", 0.5);
+        });
+
+        if reset {
+            self.voice_reset(idx);
+        }
+        if delete {
+            self.cfg.voices.remove(idx);
+            self.cfg.voice_active = self.cfg.voices.first().map(|v| v.id.clone()).unwrap_or_default();
+        }
+    }
+
     fn ui_binds(&mut self, ui: &mut egui::Ui) {
         card(ui, "Бинды · глобальные горячие клавиши", |ui| {
             ui.label(
@@ -2185,6 +2415,9 @@ fn meter(ui: &mut egui::Ui, level: f32, width: f32) {
     let col = if l > 0.9 { RED } else if l > 0.7 { YELLOW } else { GREEN };
     p.rect_filled(fill, 4.0, col);
 }
+
+const NOTE_NAMES: [&str; 12] = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
+const SCALE_NAMES: [&str; 3] = ["Хроматическая", "Мажор", "Минор"];
 
 /// Строка с ползунком: подпись, значение, единицы.
 fn slider_row(ui: &mut egui::Ui, label: &str, v: &mut f32, range: std::ops::RangeInclusive<f32>, suffix: &str, step: f64) {

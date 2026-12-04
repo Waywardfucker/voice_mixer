@@ -7,7 +7,6 @@ mod engine;
 mod soundpad;
 mod update;
 mod voice;
-mod webwidgets;
 
 use config::{AppCfg, BindCfg, Config, MicCfg, SoundCfg};
 use eframe::egui::{
@@ -549,9 +548,9 @@ struct App {
     hk_dirty: bool,
     hk_paused: bool,
     cfg_prev: Config,
-    widgets_hidden_since: Option<Instant>,
     first_frame: bool,
     was_visible: bool,
+    donate: donate::Data,
     hk_msgs: Vec<String>,
     capture: Option<Target>,
     capture_msg: String,
@@ -559,11 +558,6 @@ struct App {
     save_at: Option<Instant>,
     mic_sel: usize,
     donate_view: DonateView,
-    widgets: Option<webwidgets::Widgets>,
-    widgets_err: String,
-    widgets_tried: bool,
-    widgets_reload: bool,
-    widget_rects: [Option<egui::Rect>; 2],
     tex_loaded: bool,
     tex_donate_qr: Option<egui::TextureHandle>,
     tex_platforms: Vec<Option<egui::TextureHandle>>,
@@ -625,9 +619,9 @@ impl App {
             hk_dirty: false,
             hk_paused: false,
             cfg_prev,
-            widgets_hidden_since: None,
             first_frame: true,
             was_visible: false,
+            donate: donate::Data::new(),
             hk_msgs: Vec::new(),
             capture: None,
             capture_msg: String::new(),
@@ -635,11 +629,6 @@ impl App {
             save_at: None,
             mic_sel: 0,
             donate_view: DonateView::Support,
-            widgets: None,
-            widgets_err: String::new(),
-            widgets_tried: false,
-            widgets_reload: false,
-            widget_rects: [None, None],
             tex_loaded: false,
             tex_donate_qr: None,
             tex_platforms: Vec::new(),
@@ -1991,73 +1980,20 @@ impl App {
                 });
             }
             DonateView::Widgets => {
-                let err = self.widgets_err.clone();
-                card(
-                    ui,
-                    "Цель сбора и топ донатеров",
-                    |ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            if ui.button("Обновить").clicked() {
-                                self.widgets_reload = true;
-                                if self.widgets.is_none() {
-                                    self.widgets_tried = false;
-                                }
-                            }
-                            if ui.button("Цель в браузере").clicked() {
-                                open(donate::GOAL_WIDGET_URL);
-                            }
-                            if ui.button("Топ в браузере").clicked() {
-                                open(donate::TOP_WIDGET_URL);
-                            }
-                        });
-                        ui.add_space(6.0);
-                        if !err.is_empty() {
-                            ui.label(
-                                RichText::new("Не удалось показать виджеты внутри программы.")
-                                    .strong()
-                                    .color(YELLOW),
-                            );
-                            ui.label(RichText::new(err).small().color(pal().dim));
-                            ui.label(
-                            RichText::new("Для встроенного показа нужен Microsoft Edge WebView2 Runtime (в Windows 11 он уже есть). Пока можно открыть виджеты в браузере кнопками выше.")
-                                .small()
-                                .color(pal().dim),
-                        );
-                            if ui.button("Скачать WebView2 Runtime").clicked() {
-                                open("https://developer.microsoft.com/microsoft-edge/webview2/");
-                            }
-                        } else {
-                            let w = ((ui.available_width() - 12.0) / 2.0).max(200.0);
-                            ui.horizontal(|ui| {
-                                for (i, title) in ["Цель сбора", "Топ донатеров"].iter().enumerate()
-                                {
-                                    ui.vertical(|ui| {
-                                        ui.label(RichText::new(*title).strong());
-                                        let (rect, _) =
-                                            ui.allocate_exact_size(vec2(w, 300.0), Sense::hover());
-                                        ui.painter().rect_filled(rect, 10.0, pal().card);
-                                        ui.painter().text(
-                                            rect.center(),
-                                            egui::Align2::CENTER_CENTER,
-                                            "Загрузка…",
-                                            egui::FontId::proportional(14.0),
-                                            pal().dim,
-                                        );
-                                        // окно WebView ставится только если область целиком видна (не уехала при прокрутке)
-                                        if ui.clip_rect().contains_rect(rect) {
-                                            self.widget_rects[i] = Some(rect);
-                                        }
-                                    });
-                                }
-                            });
-                            ui.label(
-                            RichText::new("Это страницы DonateX в реальном времени. Нужен доступ в интернет.")
-                                .small()
-                                .color(pal().dim),
-                        );
-                        }
-                    },
-                );
+                if ui.button("Обновить данные").clicked() {
+                    self.donate.refresh();
+                }
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button("Страница доната").clicked() {
+                        open(donate::DONATE_URL);
+                    }
+                    if ui.button("Официальные виджеты в браузере").clicked()
+                    {
+                        open(donate::GOAL_WIDGET_URL);
+                    }
+                });
+                ui.add_space(8.0);
+                self.donate.ui(ui);
             }
             DonateView::Social => {
                 // ── наши платформы ──
@@ -2898,7 +2834,7 @@ impl Drop for App {
 }
 
 impl eframe::App for App {
-    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         if ctx.input(|i| i.viewport().close_requested())
             && !QUIT.load(Ordering::Relaxed)
             && self.cfg.tray_on_close
@@ -2958,28 +2894,10 @@ impl eframe::App for App {
             ctx.request_repaint_after(Duration::from_millis(32));
         }
         self.was_visible = visible;
-        // встроенные виджеты создаём один раз, когда впервые открыт раздел с ними
-        if visible
-            && self.tab == Tab::Donate
-            && self.donate_view == DonateView::Widgets
-            && self.widgets.is_none()
-            && !self.widgets_tried
-        {
-            self.widgets_tried = true;
-            let c = pal().card;
-            match webwidgets::Widgets::create(
-                &*frame,
-                &[donate::GOAL_WIDGET_URL, donate::TOP_WIDGET_URL],
-                (c.r(), c.g(), c.b(), 255),
-            ) {
-                Ok(w) => {
-                    self.widgets = Some(w);
-                    self.widgets_err.clear();
-                }
-                Err(e) => self.widgets_err = e,
-            }
+        if visible && self.tab == Tab::Donate && self.donate_view == DonateView::Widgets {
+            self.donate.start_if_needed();
         }
-        self.widget_rects = [None, None];
+        self.donate.poll(ctx);
         // Подготовить настоящий кадр Glow даже при старте со скрытым viewport.
         if visible || first_frame {
             egui::CentralPanel::default()
@@ -2989,26 +2907,6 @@ impl eframe::App for App {
                         self.ui(ui);
                     });
                 });
-        }
-        // поставить встроенные виджеты на свои места (или скрыть, если раздел закрыт)
-        let show_widgets =
-            visible && self.tab == Tab::Donate && self.donate_view == DonateView::Widgets;
-        if self.widgets_reload {
-            self.widgets_reload = false;
-            if let Some(w) = &self.widgets {
-                w.reload(&[donate::GOAL_WIDGET_URL, donate::TOP_WIDGET_URL]);
-            }
-        }
-        if let Some(w) = self.widgets.as_mut() {
-            let ppp = ctx.pixels_per_point();
-            for i in 0..2 {
-                let r = if show_widgets {
-                    self.widget_rects[i]
-                } else {
-                    None
-                };
-                w.place(i, r, ppp);
-            }
         }
         // Изменения сравниваются с копией, сохранённой после прошлого изменения (а не с клоном на каждый кадр).
         // Так замечаются и правки до построения интерфейса: перетащенные файлы, назначение бинда.
@@ -3039,18 +2937,6 @@ impl eframe::App for App {
             self.hk_dirty = false;
             self.hk_paused = capturing;
             self.sync_hotkeys(capturing);
-        }
-
-        // встроенные виджеты (WebView2 держит заметную память): выгружаем, если раздел закрыт больше 45 секунд
-        if self.widgets.is_some() && !show_widgets {
-            let since = *self.widgets_hidden_since.get_or_insert_with(Instant::now);
-            if since.elapsed() > Duration::from_secs(45) {
-                self.widgets = None;
-                self.widgets_tried = false;
-                self.widgets_hidden_since = None;
-            }
-        } else {
-            self.widgets_hidden_since = None;
         }
 
         if self.save_at.map_or(false, |t| Instant::now() >= t) {

@@ -1,6 +1,273 @@
 //! Вкладка «Поддержать»: ссылки, QR-картинки и вспомогательное рисование (градиенты, сердце).
 
-use eframe::egui::{self, Color32, Mesh, Painter, Pos2, Rect, Shape};
+use eframe::egui::{self, Color32, Mesh, Painter, Pos2, Rect, RichText, Shape};
+use serde::Deserialize;
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::thread;
+use std::time::{Duration, Instant};
+
+pub const PROXY_URL: &str = "https://waywardfucker.waywardfckr.workers.dev/api/donate";
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct Goal {
+    #[serde(rename = "title")]
+    pub title: Option<String>,
+    pub currency: Option<String>,
+    pub current: Option<f64>,
+    pub target: Option<f64>,
+    pub percent: Option<f64>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct Donator {
+    #[serde(rename = "username")]
+    pub name: String,
+    #[serde(rename = "totalAmountInRub")]
+    pub amount: f64,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+struct Response {
+    goal: Option<Goal>,
+    #[serde(default)]
+    top: Vec<Donator>,
+    #[serde(rename = "updatedAt")]
+    updated_at: Option<String>,
+}
+
+pub struct Data {
+    value: Option<Response>,
+    rx: Option<Receiver<Result<Response, String>>>,
+    loading: bool,
+    error: Option<String>,
+    last_request: Option<Instant>,
+    retry_after: Duration,
+}
+
+impl Data {
+    pub fn new() -> Self {
+        Self {
+            value: None,
+            rx: None,
+            loading: false,
+            error: None,
+            last_request: None,
+            retry_after: Duration::from_secs(60),
+        }
+    }
+
+    pub fn start_if_needed(&mut self) {
+        if self.loading {
+            return;
+        }
+        let due = match self.last_request {
+            None => self.value.is_none(),
+            Some(t) => t.elapsed() >= self.retry_after,
+        };
+        if due {
+            self.refresh();
+        }
+    }
+
+    pub fn refresh(&mut self) {
+        if self.loading {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        self.rx = Some(rx);
+        self.loading = true;
+        self.error = None;
+        self.last_request = Some(Instant::now());
+        thread::Builder::new()
+            .name("donatex".into())
+            .spawn(move || {
+                let result = (|| {
+                    let response = ureq::get(PROXY_URL)
+                        .timeout(Duration::from_secs(8))
+                        .call()
+                        .map_err(|e| format!("сеть: {e}"))?;
+                    if response.status() != 200 {
+                        return Err(format!("сервер вернул HTTP {}", response.status()));
+                    }
+                    let text = response
+                        .into_string()
+                        .map_err(|e| format!("ответ DonateX: {e}"))?;
+                    serde_json::from_str(&text).map_err(|e| format!("ответ DonateX: {e}"))
+                })();
+                let _ = tx.send(result);
+            })
+            .ok();
+    }
+
+    pub fn poll(&mut self, ctx: &egui::Context) {
+        let Some(rx) = self.rx.take() else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(Ok(value)) => {
+                self.value = Some(value);
+                self.loading = false;
+                self.retry_after = Duration::from_secs(60);
+                ctx.request_repaint();
+            }
+            Ok(Err(error)) => {
+                self.error = Some(error);
+                self.loading = false;
+                self.last_request = Some(Instant::now());
+                self.retry_after = Duration::from_secs(60);
+                ctx.request_repaint_after(self.retry_after);
+            }
+            Err(TryRecvError::Disconnected) => {
+                self.error = Some("поток обновления завершился".into());
+                self.loading = false;
+                self.last_request = Some(Instant::now());
+                self.retry_after = Duration::from_secs(60);
+                ctx.request_repaint_after(self.retry_after);
+            }
+            Err(TryRecvError::Empty) => {
+                self.rx = Some(rx);
+            }
+        }
+    }
+
+    pub fn ui(&self, ui: &mut egui::Ui) {
+        let dim = Color32::from_rgb(150, 150, 170);
+        if self.loading && self.value.is_none() {
+            egui::Frame::none()
+                .fill(Color32::from_rgb(38, 38, 52))
+                .rounding(12.0)
+                .inner_margin(20.0)
+                .show(ui, |ui| {
+                    ui.set_min_height(210.0);
+                    ui.vertical_centered(|ui| {
+                        ui.add_space(64.0);
+                        ui.label(
+                            RichText::new("Загрузка данных DonateX…")
+                                .size(18.0)
+                                .color(dim),
+                        );
+                    });
+                });
+        }
+        if let Some(err) = &self.error {
+            ui.label(
+                RichText::new(err)
+                    .small()
+                    .color(Color32::from_rgb(230, 190, 60)),
+            );
+        }
+        if let Some(v) = &self.value {
+            ui.vertical(|ui| {
+                let gap = 14.0;
+                egui::Frame::none()
+                    .fill(Color32::from_rgb(38, 38, 52))
+                    .rounding(12.0)
+                    .inner_margin(20.0)
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.set_min_height(0.0);
+                        let (title, cur, target, currency, percent) = if let Some(g) = &v.goal {
+                            (
+                                g.title.as_deref().unwrap_or("На развитие проекта"),
+                                g.current.unwrap_or(0.0).max(0.0),
+                                g.target.unwrap_or(0.0).max(0.0),
+                                g.currency.as_deref().unwrap_or("RUB"),
+                                g.percent.unwrap_or(0.0),
+                            )
+                        } else {
+                            ("Активной цели нет", 0.0, 0.0, "RUB", 0.0)
+                        };
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(title).size(24.0).strong());
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.label(
+                                        RichText::new(format!("{cur:.0} / {target:.0} {currency}"))
+                                            .size(16.0)
+                                            .color(dim),
+                                    );
+                                },
+                            );
+                        });
+                        ui.add_space(10.0);
+                        let available = ui.available_width();
+                        ui.add(
+                            egui::ProgressBar::new((percent / 100.0).clamp(0.0, 1.0) as f32)
+                                .desired_width(available)
+                                .desired_height(26.0)
+                                .text(format!("{percent:.0}%")),
+                        );
+                    });
+                ui.add_space(gap);
+                egui::Frame::none()
+                    .fill(Color32::from_rgb(38, 38, 52))
+                    .rounding(12.0)
+                    .inner_margin(20.0)
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.set_min_height(0.0);
+                        ui.label(
+                            RichText::new("Топ донатеров за месяц")
+                                .size(20.0)
+                                .color(dim),
+                        );
+                        ui.add_space(8.0);
+                        if v.top.is_empty() {
+                            ui.add_space(12.0);
+                            ui.vertical_centered(|ui| {
+                                ui.label(
+                                    RichText::new("Пока нет донатов за этот месяц — стань первым!")
+                                        .size(17.0)
+                                        .color(dim),
+                                );
+                            });
+                        }
+                        for (i, d) in v.top.iter().take(10).enumerate() {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(format!("#{}", i + 1))
+                                        .size(17.0)
+                                        .strong()
+                                        .color(Color32::from_rgb(230, 190, 60)),
+                                );
+                                ui.label(RichText::new(&d.name).size(17.0));
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        ui.label(
+                                            RichText::new(format!("{:.0} ₽", d.amount))
+                                                .size(17.0)
+                                                .strong(),
+                                        );
+                                    },
+                                );
+                            });
+                            ui.separator();
+                        }
+                    });
+            });
+            if let Some(t) = &v.updated_at {
+                ui.add_space(8.0);
+                ui.label(
+                    RichText::new(format!("Данные обновлены: {}", format_updated(t)))
+                        .small()
+                        .color(dim),
+                );
+            }
+        }
+    }
+}
+
+fn format_updated(value: &str) -> String {
+    let time = value.split('T').nth(1).unwrap_or(value);
+    let time = time.split('.').next().unwrap_or(time).trim_end_matches('Z');
+    if time.len() >= 8 {
+        time[..8].to_string()
+    } else {
+        "только что".into()
+    }
+}
 
 /// Страница доната на DonateX (на неё ведёт и QR-код).
 pub const DONATE_URL: &str = "https://donatex.gg/donate/waywardfucker";

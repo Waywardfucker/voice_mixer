@@ -548,7 +548,6 @@ struct App {
     hk_dirty: bool,
     hk_paused: bool,
     cfg_prev: Config,
-    first_frame: bool,
     was_visible: bool,
     donate: donate::Data,
     hk_msgs: Vec<String>,
@@ -619,7 +618,6 @@ impl App {
             hk_dirty: false,
             hk_paused: false,
             cfg_prev,
-            first_frame: true,
             was_visible: false,
             donate: donate::Data::new(),
             hk_msgs: Vec::new(),
@@ -2884,11 +2882,6 @@ impl eframe::App for App {
 
         let minimized = ctx.input(|i| i.viewport().minimized).unwrap_or(false);
         let visible = VISIBLE.load(Ordering::Relaxed) && !minimized;
-        let first_frame = std::mem::replace(&mut self.first_frame, false);
-        if first_frame && !visible && self.tray.is_none() {
-            // Не оставляем пользователя со скрытым окном, если Explorer ещё не создал трей.
-            show_window(ctx);
-        }
         if visible && !self.was_visible {
             // После восстановления рисуем ещё один кадр: размер поверхности/DPI могут обновиться позже.
             ctx.request_repaint_after(Duration::from_millis(32));
@@ -2899,7 +2892,7 @@ impl eframe::App for App {
         }
         self.donate.poll(ctx);
         // Подготовить настоящий кадр Glow даже при старте со скрытым viewport.
-        if visible || first_frame {
+        if visible {
             egui::CentralPanel::default()
                 .frame(egui::Frame::none().fill(pal().bg).inner_margin(16.0))
                 .show(ctx, |ui| {

@@ -20,9 +20,9 @@ pub struct Goal {
 
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct Donator {
-    #[serde(rename = "username")]
+    #[serde(default, alias = "username", alias = "name")]
     pub name: String,
-    #[serde(rename = "totalAmountInRub")]
+    #[serde(default, alias = "totalAmountInRub", alias = "amount")]
     pub amount: f64,
 }
 

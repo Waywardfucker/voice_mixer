@@ -236,7 +236,7 @@ impl Data {
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
                                         ui.label(
-                                            RichText::new(format!("{:.0} ₽", d.amount))
+                                            RichText::new(format!("{:.0} RUB", d.amount))
                                                 .size(17.0)
                                                 .strong(),
                                         );

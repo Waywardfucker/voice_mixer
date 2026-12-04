@@ -84,7 +84,13 @@ impl Pad {
     /// Пути играющих сейчас звуков одним снимком (интерфейс берёт его раз за кадр,
     /// а не блокирует аудио по разу на каждую плитку).
     pub fn playing_paths(&self) -> Vec<String> {
-        let mut v: Vec<String> = self.voices.lock().unwrap().iter().map(|x| x.path.clone()).collect();
+        let mut v: Vec<String> = self
+            .voices
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|x| x.path.clone())
+            .collect();
         v.sort();
         v.dedup();
         v
@@ -100,12 +106,20 @@ impl Pad {
 
     /// Сколько памяти занимает кэш декодированных звуков, в байтах.
     pub fn cache_bytes(&self) -> usize {
-        self.cache.lock().unwrap().values().map(|e| e.data.len() * 2).sum()
+        self.cache
+            .lock()
+            .unwrap()
+            .values()
+            .map(|e| e.data.len() * 2)
+            .sum()
     }
 
     /// Очистить кэш (кроме звуков, которые играют прямо сейчас).
     pub fn clear_cache(&self) {
-        self.cache.lock().unwrap().retain(|_, e| Arc::strong_count(&e.data) > 1);
+        self.cache
+            .lock()
+            .unwrap()
+            .retain(|_, e| Arc::strong_count(&e.data) > 1);
     }
 
     fn cache_get(&self, key: &Key) -> Option<Pcm> {
@@ -140,7 +154,10 @@ impl Pad {
 
     /// Убрать из кэша звуки, которых больше нет в списке.
     pub fn retain_paths(&self, paths: &[String]) {
-        self.cache.lock().unwrap().retain(|(p, _), _| paths.iter().any(|x| x == p));
+        self.cache
+            .lock()
+            .unwrap()
+            .retain(|(p, _), _| paths.iter().any(|x| x == p));
     }
 
     /// Домешать играющие звуки в `out` (стерео interleaved на частоте вывода).
@@ -179,12 +196,26 @@ impl Pad {
         if voices.len() >= MAX_VOICES {
             voices.remove(0);
         }
-        voices.push(Voice { data, pos: 0, vol, looped, path: path.to_string(), layer });
+        voices.push(Voice {
+            data,
+            pos: 0,
+            vol,
+            looped,
+            path: path.to_string(),
+            layer,
+        });
     }
 
     /// Запустить звук. Зацикленный звук при повторном вызове останавливается.
     /// `exclusive` — остановить остальные звуки, `layer` — этот звук играет поверх и не прерывается другими.
-    pub fn play(self: &Arc<Self>, path: &str, vol: f32, looped: bool, exclusive: bool, layer: bool) {
+    pub fn play(
+        self: &Arc<Self>,
+        path: &str,
+        vol: f32,
+        looped: bool,
+        exclusive: bool,
+        layer: bool,
+    ) {
         if looped && self.is_playing(path) {
             self.stop(path);
             return;
@@ -271,11 +302,19 @@ fn decode_file(path: &str, out_rate: u32) -> Result<Vec<i16>, String> {
     let file = File::open(path).map_err(|e| format!("не удалось открыть файл ({e})"))?;
     let mss = MediaSourceStream::new(Box::new(file), Default::default());
     let mut hint = Hint::new();
-    if let Some(ext) = std::path::Path::new(path).extension().and_then(|e| e.to_str()) {
+    if let Some(ext) = std::path::Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+    {
         hint.with_extension(ext);
     }
     let probed = symphonia::default::get_probe()
-        .format(&hint, mss, &FormatOptions::default(), &MetadataOptions::default())
+        .format(
+            &hint,
+            mss,
+            &FormatOptions::default(),
+            &MetadataOptions::default(),
+        )
         .map_err(|e| format!("формат не поддерживается ({e})"))?;
     let mut format = probed.format;
     let (track_id, in_rate, params) = {
@@ -284,7 +323,10 @@ fn decode_file(path: &str, out_rate: u32) -> Result<Vec<i16>, String> {
             .iter()
             .find(|t| t.codec_params.codec != CODEC_TYPE_NULL)
             .ok_or("в файле нет звуковой дорожки")?;
-        let rate = track.codec_params.sample_rate.ok_or("неизвестная частота дискретизации")?;
+        let rate = track
+            .codec_params
+            .sample_rate
+            .ok_or("неизвестная частота дискретизации")?;
         (track.id, rate, track.codec_params.clone())
     };
     let mut decoder = symphonia::default::get_codecs()
@@ -345,7 +387,10 @@ fn decode_file(path: &str, out_rate: u32) -> Result<Vec<i16>, String> {
     if out.len() % 2 != 0 {
         out.pop();
     }
-    let pcm: Vec<i16> = out.iter().map(|&x| (x.clamp(-1.0, 1.0) * 32767.0).round() as i16).collect();
+    let pcm: Vec<i16> = out
+        .iter()
+        .map(|&x| (x.clamp(-1.0, 1.0) * 32767.0).round() as i16)
+        .collect();
     Ok(pcm)
 }
 
@@ -378,9 +423,17 @@ fn resample_sinc(input: &[f32], in_rate: u32, out_rate: u32) -> Option<Vec<f32>>
         for k in 0..TAPS {
             let d = (k as f64 - (H as f64 - 1.0)) - frac;
             let x = d * cutoff;
-            let sinc = if x.abs() < 1e-12 { 1.0 } else { (pi * x).sin() / (pi * x) };
+            let sinc = if x.abs() < 1e-12 {
+                1.0
+            } else {
+                (pi * x).sin() / (pi * x)
+            };
             let wx = d / H as f64;
-            let win = if wx.abs() >= 1.0 { 0.0 } else { 0.42 + 0.5 * (pi * wx).cos() + 0.08 * (2.0 * pi * wx).cos() };
+            let win = if wx.abs() >= 1.0 {
+                0.0
+            } else {
+                0.42 + 0.5 * (pi * wx).cos() + 0.08 * (2.0 * pi * wx).cos()
+            };
             tmp[k] = cutoff * sinc * win;
             sum += tmp[k];
         }

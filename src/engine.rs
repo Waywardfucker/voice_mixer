@@ -2,8 +2,8 @@
 //! process loopback), микширование и вывод в виртуальный кабель (cpal).
 
 use crate::config::{Config, VoiceCfg};
-use crate::voice::VoiceFx;
 use crate::dsp::{smooth_coef, MicDsp, MicParams};
+use crate::voice::VoiceFx;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, Sample, SampleFormat, SizedSample, Stream, StreamConfig};
 use std::collections::{HashSet, VecDeque};
@@ -122,7 +122,11 @@ impl Source {
 
     /// Домешать источник в `out` (стерео interleaved).
     fn mix_into(&self, out: &mut [f32], rate: u32) {
-        let vol = if self.enabled.load(Relaxed) { f32::from_bits(self.volume.load(Relaxed)) } else { 0.0 };
+        let vol = if self.enabled.load(Relaxed) {
+            f32::from_bits(self.volume.load(Relaxed))
+        } else {
+            0.0
+        };
         let delay = f32::from_bits(self.delay_ms.load(Relaxed));
         let target = ((delay + JITTER_MS) * rate as f32 / 1000.0) as usize * 2;
         let mut b = self.buf.lock().unwrap();
@@ -178,7 +182,13 @@ fn drift_ratio(len_samples: usize, target: usize, rate: u32) -> f32 {
 
 /// Прочитать `frames` стерео-кадров из буфера с линейной интерполяцией и шагом `ratio`.
 /// `phase` — дробная позиция, переносится между вызовами. false, если данных не хватает (ничего не прочитано).
-fn read_adaptive(b: &mut VecDeque<f32>, frames: usize, ratio: f32, phase: &mut f32, mut f: impl FnMut(usize, f32, f32)) -> bool {
+fn read_adaptive(
+    b: &mut VecDeque<f32>,
+    frames: usize,
+    ratio: f32,
+    phase: &mut f32,
+    mut f: impl FnMut(usize, f32, f32),
+) -> bool {
     let need = (*phase + frames as f32 * ratio).ceil() as usize + 2;
     if b.len() / 2 < need {
         return false;
@@ -219,7 +229,12 @@ fn catmull(y0: f32, y1: f32, y2: f32, y3: f32, t: f32) -> f32 {
 
 impl Resampler {
     pub(crate) fn new(in_rate: u32, out_rate: u32) -> Self {
-        Self { step: in_rate as f64 / out_rate as f64, pos: 0.0, h: [[0.0; 2]; 3], pass: in_rate == out_rate }
+        Self {
+            step: in_rate as f64 / out_rate as f64,
+            pos: 0.0,
+            h: [[0.0; 2]; 3],
+            pass: in_rate == out_rate,
+        }
     }
 
     /// Ресемплинг стерео interleaved кубической интерполяцией (Catmull-Rom).
@@ -279,7 +294,6 @@ impl Shared {
     }
 }
 
-
 // ───────────────────────────── Прослушивание ─────────────────────────────
 
 pub struct Monitor {
@@ -332,7 +346,12 @@ impl Loopback {
             }
             d2.store(true, Relaxed);
         });
-        Self { pid, stop, done, handle: Some(handle) }
+        Self {
+            pid,
+            stop,
+            done,
+            handle: Some(handle),
+        }
     }
 }
 
@@ -345,12 +364,20 @@ impl Drop for Loopback {
     }
 }
 
-fn run_loopback(pid: u32, rate: u32, src: &Arc<Source>, stop: &Arc<AtomicBool>) -> Result<(), Box<dyn Error>> {
+fn run_loopback(
+    pid: u32,
+    rate: u32,
+    src: &Arc<Source>,
+    stop: &Arc<AtomicBool>,
+) -> Result<(), Box<dyn Error>> {
     use wasapi::{AudioClient, Direction, SampleType, StreamMode, WaveFormat};
 
     let mut client = AudioClient::new_application_loopback_client(pid, true)?;
     let format = WaveFormat::new(32, 32, &SampleType::Float, rate as usize, 2, None);
-    let mode = StreamMode::EventsShared { autoconvert: true, buffer_duration_hns: 0 };
+    let mode = StreamMode::EventsShared {
+        autoconvert: true,
+        buffer_duration_hns: 0,
+    };
     client.initialize_client(&format, &Direction::Capture, &mode)?;
     let event = client.set_get_eventhandle()?;
     let capture = client.get_audiocaptureclient()?;
@@ -401,7 +428,10 @@ fn find_root(sys: &System, exe: &str) -> Option<u32> {
 
 // ───────────────────────────── cpal: вывод и микрофон ─────────────────────────────
 
-fn find_dev<I: Iterator<Item = cpal::Device>>(it: Option<I>, pat: &str) -> Option<(cpal::Device, String)> {
+fn find_dev<I: Iterator<Item = cpal::Device>>(
+    it: Option<I>,
+    pat: &str,
+) -> Option<(cpal::Device, String)> {
     let p = pat.trim().to_lowercase();
     if p.is_empty() {
         return None;
@@ -541,7 +571,11 @@ where
             if primed {
                 let ratio = drift_ratio(b.len(), target, rate32);
                 ok = read_adaptive(&mut b, frames, ratio, &mut phase, |k, l, r| {
-                    write_frame(&mut data[k * ch..(k + 1) * ch], soft(l * vol), soft(r * vol));
+                    write_frame(
+                        &mut data[k * ch..(k + 1) * ch],
+                        soft(l * vol),
+                        soft(r * vol),
+                    );
                 });
             }
             if !ok {
@@ -581,18 +615,21 @@ where
     let mut params = src.params.lock().unwrap().clone();
     dsp.update(&params);
     let mut ver_seen = src.params_ver.load(Relaxed);
-    let mut voice_fx: Option<VoiceFx> = None;
+    let mut voice_fx = VoiceFx::new();
     let mut voice_ver_seen = src.voice_ver.load(Relaxed);
-    if let Some(v) = src.voice.lock().unwrap().clone() {
-        let mut fx = VoiceFx::new();
-        fx.update(&v);
-        voice_fx = Some(fx);
+    let mut voice_on = false;
+    if let Some(v) = src.voice.lock().unwrap().as_ref() {
+        voice_fx.update(v);
+        voice_on = true;
     }
-    let mut stereo: Vec<f32> = Vec::new();
-    let mut s48: Vec<f32> = Vec::new();
-    let mut proc: Vec<f32> = Vec::new();
-    let mut out: Vec<f32> = Vec::new();
-    let mut pend: Vec<f32> = Vec::new(); // моно, 48 кГц, в шкале i16
+    // Выделяем типичный запас до запуска callback, чтобы не аллоцировать
+    // на каждом аудиобуфере.
+    let scratch = |rate: u32| Vec::<f32>::with_capacity(rate as usize / 5 + DN_FRAME * 2);
+    let mut stereo = scratch(cfg.sample_rate.0);
+    let mut s48 = scratch(DN_RATE);
+    let mut proc = scratch(DN_RATE);
+    let mut out = scratch(out_rate);
+    let mut pend: Vec<f32> = Vec::with_capacity(DN_FRAME * 4); // моно, 48 кГц
     let mut frame_out = [0.0f32; DN_FRAME];
     let mut frame2 = [0.0f32; DN_FRAME];
     let mut gain = 1.0f32;
@@ -610,11 +647,14 @@ where
             let vv = src.voice_ver.load(Relaxed);
             if vv != voice_ver_seen {
                 voice_ver_seen = vv;
-                let v = src.voice.lock().unwrap().clone();
-                match v {
-                    Some(v) => voice_fx.get_or_insert_with(VoiceFx::new).update(&v),
-                    None => voice_fx = None,
+                let voice = src.voice.lock().unwrap();
+                if let Some(v) = voice.as_ref() {
+                    if !voice_on {
+                        voice_fx.clear_history();
+                    }
+                    voice_fx.update(v);
                 }
+                voice_on = voice.is_some();
             }
 
             stereo.clear();
@@ -653,7 +693,11 @@ where
                         } else if hold_left > 0 {
                             hold_left -= 1;
                         }
-                        if vad >= thr || hold_left > 0 { 1.0 } else { floor }
+                        if vad >= thr || hold_left > 0 {
+                            1.0
+                        } else {
+                            floor
+                        }
                     } else {
                         1.0
                     };
@@ -676,8 +720,8 @@ where
 
             dsp.post(&mut proc);
             src.comp_gr.store(dsp.gr_db.to_bits(), Relaxed);
-            if let Some(fx) = voice_fx.as_mut() {
-                fx.process(&mut proc);
+            if voice_on {
+                voice_fx.process(&mut proc);
             }
 
             out.clear();
@@ -780,17 +824,34 @@ impl Engine {
 
     fn apply(&mut self, cfg: Config) {
         self.shared.pad.set_master(cfg.pad_volume);
-        let voice = if cfg.voice_enabled { cfg.voices.iter().find(|v| v.id == cfg.voice_active).cloned() } else { None };
+        let voice = if cfg.voice_enabled {
+            cfg.voices
+                .iter()
+                .find(|v| v.id == cfg.voice_active)
+                .cloned()
+        } else {
+            None
+        };
         self.shared.mic.set_voice(voice);
 
-        self.apps.retain(|a| cfg.apps.iter().any(|c| c.exe.eq_ignore_ascii_case(&a.exe)));
+        self.apps
+            .retain(|a| cfg.apps.iter().any(|c| c.exe.eq_ignore_ascii_case(&a.exe)));
         for c in &cfg.apps {
-            if let Some(rt) = self.apps.iter_mut().find(|a| a.exe.eq_ignore_ascii_case(&c.exe)) {
+            if let Some(rt) = self
+                .apps
+                .iter_mut()
+                .find(|a| a.exe.eq_ignore_ascii_case(&c.exe))
+            {
                 rt.src.set(c.volume, c.delay_ms, c.enabled);
             } else {
                 let src = Source::new();
                 src.set(c.volume, c.delay_ms, c.enabled);
-                self.apps.push(AppRt { exe: c.exe.clone(), src, lb: None, retry_after: Instant::now() });
+                self.apps.push(AppRt {
+                    exe: c.exe.clone(),
+                    src,
+                    lb: None,
+                    retry_after: Instant::now(),
+                });
             }
         }
 
@@ -816,7 +877,10 @@ impl Engine {
 
     /// Передать аудиопотоку настройки того микрофона, который сейчас используется.
     fn push_mic_params(&self) {
-        let idx = self.mic.as_ref().and_then(|m| self.cfg.mics.iter().position(|c| c.name == m.pat));
+        let idx = self
+            .mic
+            .as_ref()
+            .and_then(|m| self.cfg.mics.iter().position(|c| c.name == m.pat));
         let mc = idx
             .and_then(|i| self.cfg.mics.get(i))
             .or_else(|| self.cfg.mics.iter().find(|m| m.enabled))
@@ -825,7 +889,8 @@ impl Engine {
             self.shared.mic.set(mc.volume, mc.delay_ms, !mc.muted);
             self.shared.mic.set_params(MicParams::from(mc));
         }
-        self.shared.info.lock().unwrap().active_mic_idx = if self.mic.is_some() { idx } else { None };
+        self.shared.info.lock().unwrap().active_mic_idx =
+            if self.mic.is_some() { idx } else { None };
     }
 
     fn drop_inputs(&mut self) {
@@ -838,9 +903,12 @@ impl Engine {
     fn tick(&mut self) {
         // Перечисление устройств в WASAPI дорогое и со временем раздувает память, поэтому когда всё работает,
         // устройства опрашиваются редко (раз в 15 с), а при проблемах или после смены настроек — сразу.
-        let errors = self.out_err.load(Relaxed) || self.mic_err.load(Relaxed) || self.mon_err.load(Relaxed);
+        let errors =
+            self.out_err.load(Relaxed) || self.mic_err.load(Relaxed) || self.mon_err.load(Relaxed);
         let healthy = !self.cfg.running
-            || (self.out.is_some() && self.mic.is_some() && (!self.cfg.monitor_on || self.mon_out.is_some()));
+            || (self.out.is_some()
+                && self.mic.is_some()
+                && (!self.cfg.monitor_on || self.mon_out.is_some()));
         let interval = Duration::from_secs(if healthy { 15 } else { 3 });
         let due = self.last_scan.map_or(true, |t| t.elapsed() >= interval);
         if !(self.scan_now || errors || due) {
@@ -893,7 +961,6 @@ impl Engine {
         self.ensure_monitor(&host);
     }
 
-
     fn set_mon_status(&self, s: String) {
         self.shared.info.lock().unwrap().monitor_status = s;
     }
@@ -915,15 +982,21 @@ impl Engine {
             self.set_mon_status(String::new());
             return;
         }
-        self.mon.volume.store(self.cfg.monitor_volume.to_bits(), Relaxed);
+        self.mon
+            .volume
+            .store(self.cfg.monitor_volume.to_bits(), Relaxed);
         if self.cfg.monitor_device.trim().is_empty() {
             self.stop_monitor();
             self.set_mon_status("Выберите устройство для прослушивания".into());
             return;
         }
-        let Some((dev, name)) = find_dev(host.output_devices().ok(), &self.cfg.monitor_device) else {
+        let Some((dev, name)) = find_dev(host.output_devices().ok(), &self.cfg.monitor_device)
+        else {
             self.stop_monitor();
-            self.set_mon_status(format!("Устройство «{}» не найдено", self.cfg.monitor_device));
+            self.set_mon_status(format!(
+                "Устройство «{}» не найдено",
+                self.cfg.monitor_device
+            ));
             return;
         };
         if self.out.as_ref().map(|o| o.name == name).unwrap_or(false) {
@@ -931,7 +1004,11 @@ impl Engine {
             self.set_mon_status("Прослушивание совпадает с выходом — выберите наушники".into());
             return;
         }
-        let same = self.mon_out.as_ref().map(|o| o.name == name).unwrap_or(false);
+        let same = self
+            .mon_out
+            .as_ref()
+            .map(|o| o.name == name)
+            .unwrap_or(false);
         if !same {
             self.stop_monitor();
             match self.build_monitor(&dev, &name) {
@@ -959,7 +1036,11 @@ impl Engine {
         }
         .map_err(|e| e.to_string())?;
         stream.play().map_err(|e| e.to_string())?;
-        Ok(OutRt { _stream: stream, name: name.to_string(), rate: sc.sample_rate.0 })
+        Ok(OutRt {
+            _stream: stream,
+            name: name.to_string(),
+            rate: sc.sample_rate.0,
+        })
     }
 
     fn set_out_status(&self, s: String) {
@@ -978,7 +1059,10 @@ impl Engine {
                     self.drop_inputs();
                     self.out = None;
                 }
-                self.set_out_status(format!("Устройство вывода «{}» не найдено", self.cfg.output));
+                self.set_out_status(format!(
+                    "Устройство вывода «{}» не найдено",
+                    self.cfg.output
+                ));
             }
             Some((dev, name)) => {
                 let same = self.out.as_ref().map(|o| o.name == name).unwrap_or(false);
@@ -1000,7 +1084,12 @@ impl Engine {
     fn build_output(&self, dev: &cpal::Device, name: &str) -> Result<OutRt, String> {
         let sup = dev.default_output_config().map_err(|e| e.to_string())?;
         let sc: StreamConfig = sup.config();
-        let (l, s, f, m) = (self.mix_list.clone(), self.shared.clone(), self.out_err.clone(), self.mon.clone());
+        let (l, s, f, m) = (
+            self.mix_list.clone(),
+            self.shared.clone(),
+            self.out_err.clone(),
+            self.mon.clone(),
+        );
         let stream = match sup.sample_format() {
             SampleFormat::F32 => build_out::<f32>(dev, &sc, l, s, f, m),
             SampleFormat::I16 => build_out::<i16>(dev, &sc, l, s, f, m),
@@ -1010,7 +1099,11 @@ impl Engine {
         }
         .map_err(|e| e.to_string())?;
         stream.play().map_err(|e| e.to_string())?;
-        Ok(OutRt { _stream: stream, name: name.to_string(), rate: sc.sample_rate.0 })
+        Ok(OutRt {
+            _stream: stream,
+            name: name.to_string(),
+            rate: sc.sample_rate.0,
+        })
     }
 
     fn ensure_mic(&mut self, host: &cpal::Host, out_rate: u32) {
@@ -1046,9 +1139,17 @@ impl Engine {
                 let same = self.mic.as_ref().map(|m| m.name == name).unwrap_or(false);
                 if !same {
                     self.mic = None;
-                    match start_mic(&dev, &name, &pat, out_rate, self.shared.mic.clone(), self.mic_err.clone()) {
+                    match start_mic(
+                        &dev,
+                        &name,
+                        &pat,
+                        out_rate,
+                        self.shared.mic.clone(),
+                        self.mic_err.clone(),
+                    ) {
                         Ok(m) => {
-                            *self.shared.mic.status.lock().unwrap() = format!("активен: {}", m.name);
+                            *self.shared.mic.status.lock().unwrap() =
+                                format!("активен: {}", m.name);
                             self.shared.info.lock().unwrap().active_mic = m.name.clone();
                             self.mic = Some(m);
                         }
@@ -1066,7 +1167,10 @@ impl Engine {
     }
 
     fn ensure_apps(&mut self, rate: u32) {
-        if self.last_proc.map_or(true, |t| t.elapsed() >= Duration::from_secs(2)) {
+        if self
+            .last_proc
+            .map_or(true, |t| t.elapsed() >= Duration::from_secs(2))
+        {
             self.sys.refresh_processes(ProcessesToUpdate::All, true);
             self.last_proc = Some(Instant::now());
         }
@@ -1124,5 +1228,9 @@ fn start_mic(
     }
     .map_err(|e| e.to_string())?;
     stream.play().map_err(|e| e.to_string())?;
-    Ok(MicRt { _stream: stream, name: name.to_string(), pat: pat.to_string() })
+    Ok(MicRt {
+        _stream: stream,
+        name: name.to_string(),
+        pat: pat.to_string(),
+    })
 }

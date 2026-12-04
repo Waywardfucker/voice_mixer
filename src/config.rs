@@ -13,7 +13,13 @@ pub struct AppCfg {
 
 impl Default for AppCfg {
     fn default() -> Self {
-        Self { label: String::new(), exe: String::new(), enabled: true, volume: 0.8, delay_ms: 0.0 }
+        Self {
+            label: String::new(),
+            exe: String::new(),
+            enabled: true,
+            volume: 0.8,
+            delay_ms: 0.0,
+        }
     }
 }
 
@@ -139,10 +145,13 @@ enum MicEntry {
 /// Читает и новый формат (таблицы `[[mics]]`), и старый (`mics = ["имя", ...]`).
 fn de_mics<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<MicCfg>, D::Error> {
     let v: Vec<MicEntry> = Vec::deserialize(d)?;
-    Ok(v
-        .into_iter()
+    Ok(v.into_iter()
         .map(|e| match e {
-            MicEntry::Name(n) => MicCfg { name: n, legacy: true, ..Default::default() },
+            MicEntry::Name(n) => MicCfg {
+                name: n,
+                legacy: true,
+                ..Default::default()
+            },
             MicEntry::Full(m) => m,
         })
         .collect())
@@ -236,6 +245,10 @@ pub struct VoiceCfg {
     pub noise_db: f32,
     pub noise_speaking: bool,
     pub beeps: bool,
+    /// Количество реверберации и хорусного отражения, 0–1.
+    pub space: f32,
+    /// Глубина коротких цифровых провалов, 0–1.
+    pub glitch: f32,
     // итог
     pub wet: f32,
     pub out_db: f32,
@@ -273,6 +286,8 @@ impl Default for VoiceCfg {
             noise_db: -90.0,
             noise_speaking: true,
             beeps: false,
+            space: 0.0,
+            glitch: 0.0,
             wet: 1.0,
             out_db: 0.0,
         }
@@ -280,16 +295,42 @@ impl Default for VoiceCfg {
 }
 
 fn std_voice(id: &str, name: &str) -> VoiceCfg {
-    VoiceCfg { id: id.into(), name: name.into(), base: id.into(), builtin: true, ..Default::default() }
+    VoiceCfg {
+        id: id.into(),
+        name: name.into(),
+        base: id.into(),
+        builtin: true,
+        ..Default::default()
+    }
 }
 
 /// Стандартные голоса.
 pub fn default_voices() -> Vec<VoiceCfg> {
     vec![
-        VoiceCfg { autotune: true, at_speed_ms: 12.0, ..std_voice("autotune", "Autotune") },
-        VoiceCfg { pitch_st: -3.5, tone_low_db: 3.0, tone_high_db: -1.5, ..std_voice("male", "Male") },
-        VoiceCfg { pitch_st: 4.0, tone_low_db: -3.0, tone_high_db: 2.5, ..std_voice("female", "Female") },
-        VoiceCfg { pitch_st: 8.0, tone_low_db: -4.0, tone_mid_db: 2.0, tone_high_db: 3.0, ..std_voice("baby", "Baby") },
+        VoiceCfg {
+            autotune: true,
+            at_speed_ms: 12.0,
+            ..std_voice("autotune", "Autotune")
+        },
+        VoiceCfg {
+            pitch_st: -3.5,
+            tone_low_db: 3.0,
+            tone_high_db: -1.5,
+            ..std_voice("male", "Male")
+        },
+        VoiceCfg {
+            pitch_st: 4.0,
+            tone_low_db: -3.0,
+            tone_high_db: 2.5,
+            ..std_voice("female", "Female")
+        },
+        VoiceCfg {
+            pitch_st: 8.0,
+            tone_low_db: -4.0,
+            tone_mid_db: 2.0,
+            tone_high_db: 3.0,
+            ..std_voice("baby", "Baby")
+        },
         VoiceCfg {
             hp_hz: 500.0,
             lp_hz: 3200.0,
@@ -342,6 +383,90 @@ pub fn default_voices() -> Vec<VoiceCfg> {
             beeps: true,
             out_db: -3.0,
             ..std_voice("metrocop", "Metrocop HL2")
+        },
+        VoiceCfg {
+            pitch_st: 2.5,
+            hp_hz: 380.0,
+            lp_hz: 7300.0,
+            tone_low_db: -9.0,
+            vibrato_hz: 3.2,
+            vibrato_cents: 26.0,
+            noise_db: -32.0,
+            comb_ms: 18.0,
+            comb_fb: 0.35,
+            space: 0.22,
+            out_db: -3.0,
+            ..std_voice("ghost", "Призрак")
+        },
+        VoiceCfg {
+            pitch_st: -4.5,
+            hp_hz: 145.0,
+            lp_hz: 3600.0,
+            tone_mid_db: 4.0,
+            robot_hz: 72.0,
+            robot_mix: 0.25,
+            comb_ms: 5.5,
+            comb_fb: 0.37,
+            drive_db: 10.0,
+            out_db: -5.0,
+            ..std_voice("power_armor", "Космодесант")
+        },
+        VoiceCfg {
+            hp_hz: 290.0,
+            lp_hz: 2600.0,
+            tone_mid_db: 5.0,
+            drive_db: 8.0,
+            noise_db: -42.0,
+            trem_hz: 4.4,
+            trem_depth: 0.09,
+            out_db: -4.0,
+            ..std_voice("retro_radio", "Ретро-радио")
+        },
+        VoiceCfg {
+            crush_div: 12.0,
+            crush_bits: 8.0,
+            hp_hz: 240.0,
+            lp_hz: 4100.0,
+            drive_db: 6.0,
+            glitch: 0.65,
+            out_db: -4.0,
+            ..std_voice("lag_mic", "Лагающий микро")
+        },
+        VoiceCfg {
+            pitch_st: -7.0,
+            hp_hz: 175.0,
+            lp_hz: 2850.0,
+            tone_high_db: -5.0,
+            robot_hz: 43.0,
+            robot_mix: 0.16,
+            crush_bits: 12.0,
+            out_db: -2.0,
+            ..std_voice("anonymous", "Аноним")
+        },
+        VoiceCfg {
+            pitch_st: -3.0,
+            tone_low_db: 4.0,
+            lp_hz: 6400.0,
+            vibrato_hz: 0.8,
+            vibrato_cents: 12.0,
+            space: 0.78,
+            wet: 0.9,
+            out_db: -3.0,
+            ..std_voice("heavenly_voice", "Глас с небес")
+        },
+        VoiceCfg {
+            pitch_st: -2.0,
+            hp_hz: 55.0,
+            lp_hz: 950.0,
+            tone_low_db: 3.0,
+            vibrato_hz: 1.8,
+            vibrato_cents: 44.0,
+            comb_ms: 27.0,
+            comb_fb: 0.29,
+            trem_hz: 2.3,
+            trem_depth: 0.34,
+            space: 0.19,
+            ..std_voice("bathyscaphe", "Батискаф")
         },
     ]
 }
@@ -396,7 +521,10 @@ pub struct BindCfg {
 
 impl Default for BindCfg {
     fn default() -> Self {
-        Self { action: "toggle_mic_mute".into(), key: String::new() }
+        Self {
+            action: "toggle_mic_mute".into(),
+            key: String::new(),
+        }
     }
 }
 
@@ -448,8 +576,16 @@ impl Default for Config {
             output: "Line 2".into(),
             mics: vec![MicCfg::default()],
             apps: vec![
-                AppCfg { label: "Яндекс Браузер".into(), exe: "browser.exe".into(), ..Default::default() },
-                AppCfg { label: "Яндекс Музыка".into(), exe: "Яндекс Музыка.exe".into(), ..Default::default() },
+                AppCfg {
+                    label: "Яндекс Браузер".into(),
+                    exe: "browser.exe".into(),
+                    ..Default::default()
+                },
+                AppCfg {
+                    label: "Яндекс Музыка".into(),
+                    exe: "Яндекс Музыка.exe".into(),
+                    ..Default::default()
+                },
             ],
             running: true,
             tray_on_close: true,
@@ -476,7 +612,9 @@ impl Default for Config {
 
 impl Config {
     fn base_dir() -> PathBuf {
-        let base = std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
+        let base = std::env::var_os("APPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."));
         base.join("VoiceMixer")
     }
 
@@ -521,7 +659,10 @@ impl Config {
         let legacy: LegacyMic = toml::from_str(s).unwrap_or_default();
         let migrated = c.mics.is_empty() || c.mics.iter().any(|m| m.legacy);
         if c.mics.is_empty() {
-            c.mics.push(MicCfg { legacy: true, ..Default::default() });
+            c.mics.push(MicCfg {
+                legacy: true,
+                ..Default::default()
+            });
         }
         for m in c.mics.iter_mut().filter(|m| m.legacy) {
             legacy.apply(m);
@@ -548,7 +689,11 @@ impl Config {
         front.extend(self.voices.drain(..));
         self.voices = front;
         if !self.voices.iter().any(|v| v.id == self.voice_active) {
-            self.voice_active = self.voices.first().map(|v| v.id.clone()).unwrap_or_default();
+            self.voice_active = self
+                .voices
+                .first()
+                .map(|v| v.id.clone())
+                .unwrap_or_default();
         }
         let mut used = std::collections::HashSet::new();
         let mut next = self.sounds.iter().map(|s| s.id).max().unwrap_or(0) + 1;
@@ -568,7 +713,14 @@ impl Config {
             let _ = std::fs::create_dir_all(d);
         }
         if let Ok(s) = toml::to_string_pretty(self) {
-            let _ = std::fs::write(p, s);
+            // Атомарная запись не оставляет обрезанный config.toml после сбоя питания.
+            let tmp = p.with_extension("toml.tmp");
+            if std::fs::write(&tmp, s).is_ok() {
+                let _ = std::fs::rename(&tmp, &p).or_else(|_| {
+                    let _ = std::fs::remove_file(&p);
+                    std::fs::rename(&tmp, &p)
+                });
+            }
         }
     }
 
@@ -609,7 +761,9 @@ impl Config {
                     .filter_map(|e| {
                         let p = e.path();
                         if p.extension().and_then(|x| x.to_str()) == Some("toml") {
-                            p.file_stem().and_then(|s| s.to_str()).map(|s| s.to_string())
+                            p.file_stem()
+                                .and_then(|s| s.to_str())
+                                .map(|s| s.to_string())
                         } else {
                             None
                         }

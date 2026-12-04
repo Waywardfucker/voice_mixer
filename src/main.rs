@@ -10,15 +10,17 @@ mod voice;
 mod webwidgets;
 
 use config::{AppCfg, BindCfg, Config, MicCfg, SoundCfg};
+use eframe::egui::{
+    self, vec2, Align, Color32, Layout, RichText, Rounding, Sense, Stroke, TextEdit,
+};
+use engine::Shared;
 use global_hotkey::hotkey::HotKey;
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, RwLock};
-use eframe::egui::{self, Align, Color32, Layout, RichText, Rounding, Sense, Stroke, TextEdit, vec2};
-use engine::Shared;
 use std::sync::mpsc::Sender;
 use std::sync::Arc;
+use std::sync::{Mutex, RwLock};
 use std::time::{Duration, Instant};
 use tray_icon::menu::{Menu, MenuEvent, MenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
@@ -34,7 +36,14 @@ struct Palette {
     dim: Color32,
 }
 
-const fn pal_of(bg: [u8; 3], card: [u8; 3], border: [u8; 3], accent: [u8; 3], light: [u8; 3], dim: [u8; 3]) -> Palette {
+const fn pal_of(
+    bg: [u8; 3],
+    card: [u8; 3],
+    border: [u8; 3],
+    accent: [u8; 3],
+    light: [u8; 3],
+    dim: [u8; 3],
+) -> Palette {
     Palette {
         bg: Color32::from_rgb(bg[0], bg[1], bg[2]),
         card: Color32::from_rgb(card[0], card[1], card[2]),
@@ -46,12 +55,72 @@ const fn pal_of(bg: [u8; 3], card: [u8; 3], border: [u8; 3], accent: [u8; 3], li
 }
 
 const THEMES: [(&str, Palette); 6] = [
-    ("Фиолет", pal_of([17, 17, 23], [26, 26, 36], [44, 44, 60], [124, 92, 255], [170, 150, 255], [140, 140, 160])),
-    ("Океан", pal_of([12, 18, 26], [19, 28, 40], [36, 52, 72], [40, 150, 230], [120, 200, 255], [130, 150, 170])),
-    ("Лес", pal_of([14, 20, 17], [21, 31, 26], [38, 58, 48], [52, 180, 110], [130, 225, 170], [135, 160, 145])),
-    ("Закат", pal_of([22, 15, 17], [33, 22, 25], [62, 40, 46], [240, 110, 70], [255, 170, 130], [170, 145, 145])),
-    ("Неон", pal_of([14, 12, 20], [24, 18, 34], [58, 36, 80], [230, 60, 200], [255, 140, 235], [160, 140, 175])),
-    ("Графит", pal_of([18, 18, 18], [28, 28, 28], [52, 52, 52], [110, 122, 145], [190, 200, 220], [150, 150, 150])),
+    (
+        "Фиолет",
+        pal_of(
+            [17, 17, 23],
+            [26, 26, 36],
+            [44, 44, 60],
+            [124, 92, 255],
+            [170, 150, 255],
+            [140, 140, 160],
+        ),
+    ),
+    (
+        "Океан",
+        pal_of(
+            [12, 18, 26],
+            [19, 28, 40],
+            [36, 52, 72],
+            [40, 150, 230],
+            [120, 200, 255],
+            [130, 150, 170],
+        ),
+    ),
+    (
+        "Лес",
+        pal_of(
+            [14, 20, 17],
+            [21, 31, 26],
+            [38, 58, 48],
+            [52, 180, 110],
+            [130, 225, 170],
+            [135, 160, 145],
+        ),
+    ),
+    (
+        "Закат",
+        pal_of(
+            [22, 15, 17],
+            [33, 22, 25],
+            [62, 40, 46],
+            [240, 110, 70],
+            [255, 170, 130],
+            [170, 145, 145],
+        ),
+    ),
+    (
+        "Неон",
+        pal_of(
+            [14, 12, 20],
+            [24, 18, 34],
+            [58, 36, 80],
+            [230, 60, 200],
+            [255, 140, 235],
+            [160, 140, 175],
+        ),
+    ),
+    (
+        "Графит",
+        pal_of(
+            [18, 18, 18],
+            [28, 28, 28],
+            [52, 52, 52],
+            [110, 122, 145],
+            [190, 200, 220],
+            [150, 150, 150],
+        ),
+    ),
 ];
 
 static PAL: RwLock<Palette> = RwLock::new(THEMES[0].1);
@@ -61,7 +130,11 @@ fn pal() -> Palette {
 }
 
 fn set_theme(name: &str) {
-    let p = THEMES.iter().find(|(n, _)| *n == name).map(|(_, p)| *p).unwrap_or(THEMES[0].1);
+    let p = THEMES
+        .iter()
+        .find(|(n, _)| *n == name)
+        .map(|(_, p)| *p)
+        .unwrap_or(THEMES[0].1);
     *PAL.write().unwrap() = p;
 }
 
@@ -98,10 +171,17 @@ fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Voice Mixer")
-            .with_inner_size([660.0, 800.0])
-            .with_min_inner_size([680.0, 480.0])
-            .with_icon(egui::IconData { rgba: icon_rgba(128), width: 128, height: 128 })
+            // Больше места для строки вкладок; длинные панели прокручиваются.
+            .with_inner_size([1040.0, 800.0])
+            .with_min_inner_size([760.0, 560.0])
+            .with_icon(egui::IconData {
+                rgba: icon_rgba(128),
+                width: 128,
+                height: 128,
+            })
             .with_visible(!hidden),
+        // eframe 0.29 uses Glow here; keep the renderer explicit for the Windows startup path.
+        renderer: eframe::Renderer::Glow,
         ..Default::default()
     };
 
@@ -233,7 +313,9 @@ fn start_update_thread(ctx: egui::Context, upd: Arc<update::Updater>, cfg: Arc<M
     std::thread::Builder::new()
         .name("updates".into())
         .spawn(move || {
-            std::thread::sleep(Duration::from_secs(12));
+            // При автозапуске WebView/рендерер Windows иногда ещё не готов.
+            // Даём окну и аудиостеку стабилизироваться до сетевой проверки.
+            std::thread::sleep(Duration::from_secs(18));
             loop {
                 let (check, auto) = {
                     let c = cfg.lock().unwrap();
@@ -269,11 +351,17 @@ fn start_hotkey_thread(ctx: egui::Context, map: Arc<Mutex<HashMap<u32, Act>>>, r
 /// Действия, на которые можно повесить бинд: (id, название).
 fn bind_actions(cfg: &Config) -> Vec<(String, String)> {
     let mut v: Vec<(String, String)> = vec![
-        ("toggle_mic_mute".into(), "Выключить / включить микрофон".into()),
+        (
+            "toggle_mic_mute".into(),
+            "Выключить / включить микрофон".into(),
+        ),
         ("toggle_denoise".into(), "Шумоподавление вкл / выкл".into()),
         ("toggle_gate".into(), "Гейт по голосу вкл / выкл".into()),
         ("toggle_monitor".into(), "Прослушивание вкл / выкл".into()),
-        ("toggle_running".into(), "Запустить / остановить микшер".into()),
+        (
+            "toggle_running".into(),
+            "Запустить / остановить микшер".into(),
+        ),
         ("stop_sounds".into(), "Остановить все звуки Soundpad".into()),
         ("show_window".into(), "Показать окно".into()),
         ("voice_toggle".into(), "Смена голоса вкл / выкл".into()),
@@ -282,8 +370,15 @@ fn bind_actions(cfg: &Config) -> Vec<(String, String)> {
         v.push((format!("voice:{}", vc.id), format!("Голос: {}", vc.name)));
     }
     for a in &cfg.apps {
-        let name = if a.label.is_empty() { a.exe.clone() } else { a.label.clone() };
-        v.push((format!("app:{}", a.exe), format!("Звук приложения вкл / выкл: {name}")));
+        let name = if a.label.is_empty() {
+            a.exe.clone()
+        } else {
+            a.label.clone()
+        };
+        v.push((
+            format!("app:{}", a.exe),
+            format!("Звук приложения вкл / выкл: {name}"),
+        ));
     }
     v
 }
@@ -315,11 +410,15 @@ fn signature(cfg: &Config) -> String {
 fn key_name(k: egui::Key) -> Option<String> {
     let d = format!("{:?}", k);
     match d.as_str() {
-        "Space" | "Enter" | "Tab" | "Backspace" | "Insert" | "Delete" | "Home" | "End" | "PageUp" | "PageDown"
-        | "ArrowUp" | "ArrowDown" | "ArrowLeft" | "ArrowRight" => Some(d.clone()),
+        "Space" | "Enter" | "Tab" | "Backspace" | "Insert" | "Delete" | "Home" | "End"
+        | "PageUp" | "PageDown" | "ArrowUp" | "ArrowDown" | "ArrowLeft" | "ArrowRight" => {
+            Some(d.clone())
+        }
         _ if d.len() == 1 && d.chars().all(|c| c.is_ascii_uppercase()) => Some(d.clone()),
         _ if d.starts_with("Num") && d.len() == 4 => Some(d[3..].to_string()),
-        _ if d.len() > 1 && d.starts_with('F') && d[1..].chars().all(|c| c.is_ascii_digit()) => Some(d.clone()),
+        _ if d.len() > 1 && d.starts_with('F') && d[1..].chars().all(|c| c.is_ascii_digit()) => {
+            Some(d.clone())
+        }
         _ => None,
     }
 }
@@ -335,18 +434,32 @@ fn donate_button(ui: &mut egui::Ui, active: bool) -> egui::Response {
     let pulse = 0.5 + 0.5 * (t * 2.2).sin();
     let hot = resp.hovered() || active;
     let (a, b) = if hot {
-        (Color32::from_rgb(255, 99, 150), Color32::from_rgb(150, 110, 255))
+        (
+            Color32::from_rgb(255, 99, 150),
+            Color32::from_rgb(150, 110, 255),
+        )
     } else {
-        (Color32::from_rgb(236, 72, 130), Color32::from_rgb(124, 92, 255))
+        (
+            Color32::from_rgb(236, 72, 130),
+            Color32::from_rgb(124, 92, 255),
+        )
     };
     let painter = ui.painter();
     painter.rect_stroke(
         rect.expand(1.0 + 2.5 * pulse),
         11.0,
-        Stroke::new(1.5_f32, Color32::from_rgba_unmultiplied(255, 120, 170, (50.0 + 110.0 * pulse) as u8)),
+        Stroke::new(
+            1.5_f32,
+            Color32::from_rgba_unmultiplied(255, 120, 170, (50.0 + 110.0 * pulse) as u8),
+        ),
     );
     donate::gradient_rounded(painter, rect, 9.0, a, b);
-    donate::heart(painter, rect.left_center() + vec2(19.0, 0.0), 6.5 + pulse, Color32::WHITE);
+    donate::heart(
+        painter,
+        rect.left_center() + vec2(19.0, 0.0),
+        6.5 + pulse,
+        Color32::WHITE,
+    );
     painter.text(
         rect.left_center() + vec2(34.0, 0.0),
         egui::Align2::LEFT_CENTER,
@@ -354,7 +467,8 @@ fn donate_button(ui: &mut egui::Ui, active: bool) -> egui::Response {
         egui::FontId::proportional(14.0),
         Color32::WHITE,
     );
-    resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Поддержать проект")
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text("Поддержать проект")
 }
 
 /// Значение фильтра «Без группы» (служебная строка, не совпадает с названием группы).
@@ -367,11 +481,13 @@ fn mode_combo(ui: &mut egui::Ui, id: impl std::hash::Hash, v: &mut Option<bool>)
         Some(true) => "останавливает другие",
         Some(false) => "играет поверх",
     };
-    egui::ComboBox::from_id_salt(id).selected_text(label).show_ui(ui, |ui| {
-        ui.selectable_value(v, None, "как в настройках");
-        ui.selectable_value(v, Some(true), "останавливает другие");
-        ui.selectable_value(v, Some(false), "играет поверх");
-    });
+    egui::ComboBox::from_id_salt(id)
+        .selected_text(label)
+        .show_ui(ui, |ui| {
+            ui.selectable_value(v, None, "как в настройках");
+            ui.selectable_value(v, Some(true), "останавливает другие");
+            ui.selectable_value(v, Some(false), "играет поверх");
+        });
 }
 
 /// Проиграть звук `i` из конфига с учётом режима (общего или своего).
@@ -382,20 +498,36 @@ fn play_cfg_sound(shared: &Shared, cfg: &Config, i: usize) {
             Some(false) => (false, true),
             None => (cfg.pad_exclusive, false),
         };
-        shared.pad.play(&s.path, s.volume, s.looped, exclusive, layer);
+        shared
+            .pad
+            .play(&s.path, s.volume, s.looped, exclusive, layer);
     }
 }
 
 fn add_sound(cfg: &mut Config, path: &str) -> bool {
     let p = std::path::Path::new(path);
-    let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
+    let ext = p
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_lowercase();
     if !soundpad::EXTENSIONS.contains(&ext.as_str()) || cfg.sounds.iter().any(|s| s.path == path) {
         return false;
     }
-    let name = p.file_stem().and_then(|n| n.to_str()).unwrap_or("звук").to_string();
+    let name = p
+        .file_stem()
+        .and_then(|n| n.to_str())
+        .unwrap_or("звук")
+        .to_string();
     let volume = cfg.pad_default_volume;
     let id = cfg.sounds.iter().map(|s| s.id).max().unwrap_or(0) + 1;
-    cfg.sounds.push(SoundCfg { id, name, path: path.to_string(), volume, ..Default::default() });
+    cfg.sounds.push(SoundCfg {
+        id,
+        name,
+        path: path.to_string(),
+        volume,
+        ..Default::default()
+    });
     true
 }
 
@@ -418,6 +550,8 @@ struct App {
     hk_paused: bool,
     cfg_prev: Config,
     widgets_hidden_since: Option<Instant>,
+    first_frame: bool,
+    was_visible: bool,
     hk_msgs: Vec<String>,
     capture: Option<Target>,
     capture_msg: String,
@@ -492,6 +626,8 @@ impl App {
             hk_paused: false,
             cfg_prev,
             widgets_hidden_since: None,
+            first_frame: true,
+            was_visible: false,
             hk_msgs: Vec::new(),
             capture: None,
             capture_msg: String::new(),
@@ -546,14 +682,20 @@ impl App {
             }
             for x in &self.cfg.binds {
                 if !x.key.is_empty() {
-                    want.push((x.key.clone(), Act::Action(x.action.clone()), action_label(&self.cfg, &x.action)));
+                    want.push((
+                        x.key.clone(),
+                        Act::Action(x.action.clone()),
+                        action_label(&self.cfg, &x.action),
+                    ));
                 }
             }
             for (key, act, label) in want {
                 match key.parse::<HotKey>() {
                     Ok(hk) => {
                         if map.contains_key(&hk.id()) {
-                            self.hk_msgs.push(format!("{key} ({label}): сочетание уже занято другим пунктом"));
+                            self.hk_msgs.push(format!(
+                                "{key} ({label}): сочетание уже занято другим пунктом"
+                            ));
                             continue;
                         }
                         match m.register(hk) {
@@ -578,7 +720,13 @@ impl App {
         };
         let events = ctx.input(|i| i.events.clone());
         for ev in events {
-            if let egui::Event::Key { key, pressed: true, modifiers, .. } = ev {
+            if let egui::Event::Key {
+                key,
+                pressed: true,
+                modifiers,
+                ..
+            } = ev
+            {
                 if key == egui::Key::Escape {
                     self.capture = None;
                     self.capture_msg.clear();
@@ -632,8 +780,16 @@ impl App {
         } else {
             format!("бинд: {key}")
         };
-        let btn = egui::Button::new(RichText::new(label).color(if capturing { Color32::WHITE } else { pal().accent_light }))
-            .fill(if capturing { pal().accent } else { Color32::from_rgb(40, 40, 54) });
+        let btn = egui::Button::new(RichText::new(label).color(if capturing {
+            Color32::WHITE
+        } else {
+            pal().accent_light
+        }))
+        .fill(if capturing {
+            pal().accent
+        } else {
+            Color32::from_rgb(40, 40, 54)
+        });
         if ui.add(btn).clicked() {
             self.capture = if capturing { None } else { Some(target) };
             self.capture_msg.clear();
@@ -661,7 +817,11 @@ impl App {
         ui.horizontal(|ui| {
             ui.label(RichText::new("Voice Mixer").size(26.0).strong());
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let (txt, col) = if self.cfg.running { ("Остановить", RED) } else { ("Запустить", pal().accent) };
+                let (txt, col) = if self.cfg.running {
+                    ("Остановить", RED)
+                } else {
+                    ("Запустить", pal().accent)
+                };
                 let btn = egui::Button::new(RichText::new(txt).strong().color(Color32::WHITE))
                     .fill(col)
                     .rounding(8.0)
@@ -669,7 +829,11 @@ impl App {
                 if ui.add(btn).clicked() {
                     self.cfg.running = !self.cfg.running;
                 }
-                let (st, c) = if self.cfg.running { ("Работает", GREEN) } else { ("Остановлено", pal().dim) };
+                let (st, c) = if self.cfg.running {
+                    ("Работает", GREEN)
+                } else {
+                    ("Остановлено", pal().dim)
+                };
                 status_dot(ui, c, st, true);
             });
         });
@@ -689,7 +853,11 @@ impl App {
                 (Tab::Settings, "Настройки"),
             ] {
                 let sel = self.tab == t;
-                let txt = RichText::new(label).size(15.0).strong().color(if sel { Color32::WHITE } else { pal().dim });
+                let txt = RichText::new(label).size(15.0).strong().color(if sel {
+                    Color32::WHITE
+                } else {
+                    pal().dim
+                });
                 let btn = egui::Button::new(txt)
                     .fill(if sel { pal().accent } else { pal().card })
                     .rounding(8.0)
@@ -726,7 +894,11 @@ impl App {
                 ui.label(RichText::new("На выходе").small().color(pal().dim));
                 meter(ui, shared.out_level(), ui.available_width());
             });
-            ui.label(RichText::new("Выбор выхода и прослушивание находятся на вкладке «Настройки».").small().color(pal().dim));
+            ui.label(
+                RichText::new("Выбор выхода и прослушивание находятся на вкладке «Настройки».")
+                    .small()
+                    .color(pal().dim),
+            );
         });
 
         // ── Микрофон (кратко) ──
@@ -764,59 +936,67 @@ impl App {
         });
 
         // ── Приложения ──
-        card(ui, "Приложения · звук также остаётся в ваших наушниках", |ui| {
-            let mut remove: Option<usize> = None;
-            let count = self.cfg.apps.len();
-            for (i, a) in self.cfg.apps.iter_mut().enumerate() {
-                let (status, level) = shared
-                    .apps
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .find(|(e, _)| e.eq_ignore_ascii_case(&a.exe))
-                    .map(|(_, s)| (s.status.lock().unwrap().clone(), s.level()))
-                    .unwrap_or_default();
-                ui.horizontal(|ui| {
-                    ui.checkbox(&mut a.enabled, "");
-                    ui.label(RichText::new(&a.label).strong());
-                    ui.label(RichText::new(&a.exe).small().color(pal().dim));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if icon_btn(ui, Ic::Close) {
-                            remove = Some(i);
-                        }
-                        ui.label(RichText::new(&status).small().color(pal().dim));
+        card(
+            ui,
+            "Приложения · звук также остаётся в ваших наушниках",
+            |ui| {
+                let mut remove: Option<usize> = None;
+                let count = self.cfg.apps.len();
+                for (i, a) in self.cfg.apps.iter_mut().enumerate() {
+                    let (status, level) = shared
+                        .apps
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .find(|(e, _)| e.eq_ignore_ascii_case(&a.exe))
+                        .map(|(_, s)| (s.status.lock().unwrap().clone(), s.level()))
+                        .unwrap_or_default();
+                    ui.horizontal(|ui| {
+                        ui.checkbox(&mut a.enabled, "");
+                        ui.label(RichText::new(&a.label).strong());
+                        ui.label(RichText::new(&a.exe).small().color(pal().dim));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if icon_btn(ui, Ic::Close) {
+                                remove = Some(i);
+                            }
+                            ui.label(RichText::new(&status).small().color(pal().dim));
+                        });
                     });
-                });
-                sliders(ui, &mut a.volume, &mut a.delay_ms);
-                ui.horizontal(|ui| {
-                    meter(ui, level, ui.available_width());
-                });
-                if i + 1 < count {
-                    ui.add_space(4.0);
-                    ui.separator();
-                }
-            }
-            if let Some(i) = remove {
-                self.cfg.apps.remove(i);
-            }
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                ui.add(TextEdit::singleline(&mut self.new_app).hint_text("имя_процесса.exe").desired_width(180.0));
-                if ui.button("Добавить").clicked() && !self.new_app.trim().is_empty() {
-                    let exe = self.new_app.trim().to_string();
-                    add_app(&mut self.cfg, &exe, &exe);
-                    self.new_app.clear();
-                }
-            });
-            ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new("Быстро:").small().color(pal().dim));
-                for (label, exe) in PRESETS {
-                    if ui.small_button(label).clicked() {
-                        add_app(&mut self.cfg, label, exe);
+                    sliders(ui, &mut a.volume, &mut a.delay_ms);
+                    ui.horizontal(|ui| {
+                        meter(ui, level, ui.available_width());
+                    });
+                    if i + 1 < count {
+                        ui.add_space(4.0);
+                        ui.separator();
                     }
                 }
-            });
-        });
+                if let Some(i) = remove {
+                    self.cfg.apps.remove(i);
+                }
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.add(
+                        TextEdit::singleline(&mut self.new_app)
+                            .hint_text("имя_процесса.exe")
+                            .desired_width(180.0),
+                    );
+                    if ui.button("Добавить").clicked() && !self.new_app.trim().is_empty() {
+                        let exe = self.new_app.trim().to_string();
+                        add_app(&mut self.cfg, &exe, &exe);
+                        self.new_app.clear();
+                    }
+                });
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("Быстро:").small().color(pal().dim));
+                    for (label, exe) in PRESETS {
+                        if ui.small_button(label).clicked() {
+                            add_app(&mut self.cfg, label, exe);
+                        }
+                    }
+                });
+            },
+        );
     }
 
     fn play_sound(&self, i: usize) {
@@ -829,7 +1009,10 @@ impl App {
         card(ui, "Soundpad · звуки в микс", |ui| {
             ui.horizontal_wrapped(|ui| {
                 if ui.button("Добавить звуки…").clicked() {
-                    if let Some(files) = rfd::FileDialog::new().add_filter("Аудио", &soundpad::EXTENSIONS).pick_files() {
+                    if let Some(files) = rfd::FileDialog::new()
+                        .add_filter("Аудио", &soundpad::EXTENSIONS)
+                        .pick_files()
+                    {
                         for f in files {
                             let path = f.to_string_lossy().to_string();
                             if add_sound(&mut self.cfg, &path) {
@@ -841,20 +1024,35 @@ impl App {
                 if ui.button("Стоп всё").clicked() {
                     shared.pad.stop_all();
                 }
-                ui.checkbox(&mut self.cfg.pad_exclusive, "Новый звук останавливает предыдущий");
-                ui.label(RichText::new(format!("играет: {}", shared.pad.playing())).small().color(pal().dim));
+                ui.checkbox(
+                    &mut self.cfg.pad_exclusive,
+                    "Новый звук останавливает предыдущий",
+                );
+                ui.label(
+                    RichText::new(format!("играет: {}", shared.pad.playing()))
+                        .small()
+                        .color(pal().dim),
+                );
             });
             ui.horizontal(|ui| {
                 ui.label("Общая громкость");
                 ui.add(
                     egui::Slider::new(&mut self.cfg.pad_volume, 0.0..=3.0)
                         .custom_formatter(|v, _| format!("{:.0}%", v * 100.0))
-                        .custom_parser(|s| s.trim().trim_end_matches('%').parse::<f64>().ok().map(|x| x / 100.0)),
+                        .custom_parser(|s| {
+                            s.trim()
+                                .trim_end_matches('%')
+                                .parse::<f64>()
+                                .ok()
+                                .map(|x| x / 100.0)
+                        }),
                 );
             });
             if self.capture.is_some() {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("Назначение бинда: нажмите сочетание клавиш").color(YELLOW));
+                    ui.label(
+                        RichText::new("Назначение бинда: нажмите сочетание клавиш").color(YELLOW),
+                    );
                     if ui.small_button("Отмена").clicked() {
                         self.capture = None;
                         self.capture_msg.clear();
@@ -895,7 +1093,10 @@ impl App {
                 .collect();
             groups.sort();
             groups.dedup();
-            if !self.pad_group.is_empty() && self.pad_group != NO_GROUP && !groups.contains(&self.pad_group) {
+            if !self.pad_group.is_empty()
+                && self.pad_group != NO_GROUP
+                && !groups.contains(&self.pad_group)
+            {
                 self.pad_group.clear();
             }
             ui.horizontal(|ui| {
@@ -916,23 +1117,41 @@ impl App {
                 } else {
                     self.pad_group.clone()
                 };
-                egui::ComboBox::from_id_salt("pad_group").width(150.0).selected_text(sel_text).show_ui(ui, |ui| {
-                    ui.selectable_value(&mut self.pad_group, String::new(), "Все группы");
-                    ui.selectable_value(&mut self.pad_group, NO_GROUP.to_string(), "Без группы");
-                    for g in &groups {
-                        ui.selectable_value(&mut self.pad_group, g.clone(), g.as_str());
-                    }
-                });
+                egui::ComboBox::from_id_salt("pad_group")
+                    .width(150.0)
+                    .selected_text(sel_text)
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut self.pad_group, String::new(), "Все группы");
+                        ui.selectable_value(
+                            &mut self.pad_group,
+                            NO_GROUP.to_string(),
+                            "Без группы",
+                        );
+                        for g in &groups {
+                            ui.selectable_value(&mut self.pad_group, g.clone(), g.as_str());
+                        }
+                    });
                 ui.checkbox(&mut self.pad_sort, "по алфавиту");
                 ui.selectable_value(&mut self.cfg.pad_view, "Плитки".to_string(), "Плитки");
                 ui.selectable_value(&mut self.cfg.pad_view, "Список".to_string(), "Список");
-                let pp_text = if self.cfg.pad_per_page == 0 { "все".to_string() } else { format!("по {}", self.cfg.pad_per_page) };
-                egui::ComboBox::from_id_salt("pad_pp").width(80.0).selected_text(pp_text).show_ui(ui, |ui| {
-                    for v in [12u32, 24, 48, 96, 0] {
-                        let label = if v == 0 { "все".to_string() } else { format!("по {v}") };
-                        ui.selectable_value(&mut self.cfg.pad_per_page, v, label);
-                    }
-                });
+                let pp_text = if self.cfg.pad_per_page == 0 {
+                    "все".to_string()
+                } else {
+                    format!("по {}", self.cfg.pad_per_page)
+                };
+                egui::ComboBox::from_id_salt("pad_pp")
+                    .width(80.0)
+                    .selected_text(pp_text)
+                    .show_ui(ui, |ui| {
+                        for v in [12u32, 24, 48, 96, 0] {
+                            let label = if v == 0 {
+                                "все".to_string()
+                            } else {
+                                format!("по {v}")
+                            };
+                            ui.selectable_value(&mut self.cfg.pad_per_page, v, label);
+                        }
+                    });
             });
 
             // ── какие звуки показывать ──
@@ -962,26 +1181,44 @@ impl App {
                 self.pad_filter_sig = fsig;
                 self.pad_page = 0;
             }
-            let pages = if pp == 0 { 1 } else { ((vis.len() + pp - 1) / pp).max(1) };
+            let pages = if pp == 0 {
+                1
+            } else {
+                ((vis.len() + pp - 1) / pp).max(1)
+            };
             if self.pad_page >= pages {
                 self.pad_page = pages - 1;
             }
             let (a, b) = if pp == 0 {
                 (0, vis.len())
             } else {
-                (self.pad_page * pp, ((self.pad_page + 1) * pp).min(vis.len()))
+                (
+                    self.pad_page * pp,
+                    ((self.pad_page + 1) * pp).min(vis.len()),
+                )
             };
             ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new(format!("найдено {} · страница {} из {}", vis.len(), self.pad_page + 1, pages))
-                        .small()
-                        .color(pal().dim),
+                    RichText::new(format!(
+                        "найдено {} · страница {} из {}",
+                        vis.len(),
+                        self.pad_page + 1,
+                        pages
+                    ))
+                    .small()
+                    .color(pal().dim),
                 );
                 if pages > 1 {
-                    if ui.add_enabled(self.pad_page > 0, egui::Button::new("Назад")).clicked() {
+                    if ui
+                        .add_enabled(self.pad_page > 0, egui::Button::new("Назад"))
+                        .clicked()
+                    {
                         self.pad_page -= 1;
                     }
-                    if ui.add_enabled(self.pad_page + 1 < pages, egui::Button::new("Далее")).clicked() {
+                    if ui
+                        .add_enabled(self.pad_page + 1 < pages, egui::Button::new("Далее"))
+                        .clicked()
+                    {
                         self.pad_page += 1;
                     }
                 }
@@ -1002,15 +1239,18 @@ impl App {
                 }
             } else {
                 let tile_w = 150.0_f32;
-                let cols = (((ui.available_width() + 8.0) / (tile_w + 8.0)).floor() as usize).max(1);
-                egui::Grid::new("pad_tiles").spacing([8.0, 8.0]).show(ui, |ui| {
-                    for (k, &i) in items.iter().enumerate() {
-                        self.sound_tile(ui, i, tile_w);
-                        if (k + 1) % cols == 0 {
-                            ui.end_row();
+                let cols =
+                    (((ui.available_width() + 8.0) / (tile_w + 8.0)).floor() as usize).max(1);
+                egui::Grid::new("pad_tiles")
+                    .spacing([8.0, 8.0])
+                    .show(ui, |ui| {
+                        for (k, &i) in items.iter().enumerate() {
+                            self.sound_tile(ui, i, tile_w);
+                            if (k + 1) % cols == 0 {
+                                ui.end_row();
+                            }
                         }
-                    }
-                });
+                    });
             }
         });
 
@@ -1022,7 +1262,11 @@ impl App {
         }
         ui.add_space(4.0);
         for m in &self.hk_msgs {
-            ui.label(RichText::new(format!("Бинд не работает: {m}")).small().color(YELLOW));
+            ui.label(
+                RichText::new(format!("Бинд не работает: {m}"))
+                    .small()
+                    .color(YELLOW),
+            );
         }
     }
 
@@ -1030,7 +1274,12 @@ impl App {
     fn sound_tile(&mut self, ui: &mut egui::Ui, i: usize, w: f32) {
         let (path, name, key, group) = {
             let s = &self.cfg.sounds[i];
-            (s.path.clone(), s.name.clone(), s.key.clone(), s.group.trim().to_string())
+            (
+                s.path.clone(),
+                s.name.clone(),
+                s.key.clone(),
+                s.group.trim().to_string(),
+            )
         };
         let playing = self.pad_playing.iter().any(|p| *p == path);
         let capturing = self.capture == Some(Target::Sound(i));
@@ -1100,16 +1349,29 @@ impl App {
         ui.label(RichText::new("Название").small().color(pal().dim));
         ui.add(TextEdit::singleline(&mut self.cfg.sounds[i].name).desired_width(250.0));
         ui.label(RichText::new("Группа").small().color(pal().dim));
-        ui.add(TextEdit::singleline(&mut self.cfg.sounds[i].group).hint_text("без группы").desired_width(250.0));
+        ui.add(
+            TextEdit::singleline(&mut self.cfg.sounds[i].group)
+                .hint_text("без группы")
+                .desired_width(250.0),
+        );
         ui.horizontal(|ui| {
             ui.label("Громкость");
             ui.add(
                 egui::Slider::new(&mut self.cfg.sounds[i].volume, 0.0..=3.0)
                     .custom_formatter(|v, _| format!("{:.0}%", v * 100.0))
-                    .custom_parser(|s| s.trim().trim_end_matches('%').parse::<f64>().ok().map(|x| x / 100.0)),
+                    .custom_parser(|s| {
+                        s.trim()
+                            .trim_end_matches('%')
+                            .parse::<f64>()
+                            .ok()
+                            .map(|x| x / 100.0)
+                    }),
             );
         });
-        ui.checkbox(&mut self.cfg.sounds[i].looped, "зациклить (повторное нажатие — стоп)");
+        ui.checkbox(
+            &mut self.cfg.sounds[i].looped,
+            "зациклить (повторное нажатие — стоп)",
+        );
         ui.horizontal(|ui| {
             ui.label("Режим");
             mode_combo(ui, ("pad_mode_menu", i), &mut self.cfg.sounds[i].exclusive);
@@ -1150,13 +1412,27 @@ impl App {
             ui.add(
                 egui::Slider::new(&mut self.cfg.sounds[i].volume, 0.0..=3.0)
                     .custom_formatter(|v, _| format!("{:.0}%", v * 100.0))
-                    .custom_parser(|s| s.trim().trim_end_matches('%').parse::<f64>().ok().map(|x| x / 100.0)),
+                    .custom_parser(|s| {
+                        s.trim()
+                            .trim_end_matches('%')
+                            .parse::<f64>()
+                            .ok()
+                            .map(|x| x / 100.0)
+                    }),
             );
             ui.checkbox(&mut self.cfg.sounds[i].looped, "зациклить");
             mode_combo(ui, ("pad_mode_row", i), &mut self.cfg.sounds[i].exclusive);
-            ui.add(TextEdit::singleline(&mut self.cfg.sounds[i].group).hint_text("группа").desired_width(100.0));
+            ui.add(
+                TextEdit::singleline(&mut self.cfg.sounds[i].group)
+                    .hint_text("группа")
+                    .desired_width(100.0),
+            );
         });
-        ui.label(RichText::new(&self.cfg.sounds[i].path).small().color(pal().dim));
+        ui.label(
+            RichText::new(&self.cfg.sounds[i].path)
+                .small()
+                .color(pal().dim),
+        );
     }
 
     /// Плашка об обновлении над вкладками.
@@ -1167,53 +1443,58 @@ impl App {
                 if self.upd_dismissed == rel.version {
                     return;
                 }
-                card(ui, &format!("Доступна версия {}", rel.version), |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(format!("Сейчас установлена {}.", update::CURRENT));
-                        if ui.button("Обновить").clicked() {
-                            self.upd.install(ctx.clone(), rel.clone());
-                        }
-                        if ui.button("Что нового").clicked() {
-                            ctx.open_url(egui::OpenUrl::new_tab(rel.page.clone()));
-                        }
-                        if ui.button("Позже").clicked() {
-                            self.upd_dismissed = rel.version.clone();
-                        }
-                    });
-                    if rel.sha256.is_none() {
-                        ui.label(
-                            RichText::new("У релиза нет контрольной суммы: файл нельзя проверить, поэтому автоматическая установка отключена.")
-                                .small()
-                                .color(YELLOW),
-                        );
-                    }
-                    if !rel.notes.trim().is_empty() {
-                        ui.collapsing("Что изменилось", |ui| {
-                            ui.label(RichText::new(&rel.notes).small().color(pal().dim));
+                card(
+                    ui,
+                    &format!("Доступна версия {}", rel.version),
+                    |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(format!("Сейчас установлена {}.", update::CURRENT));
+                            if ui.button("Обновить").clicked() {
+                                self.upd.install(ctx.clone(), rel.clone());
+                            }
+                            if ui.button("Что нового").clicked() {
+                                ctx.open_url(egui::OpenUrl::new_tab(rel.page.clone()));
+                            }
+                            if ui.button("Позже").clicked() {
+                                self.upd_dismissed = rel.version.clone();
+                            }
                         });
-                    }
-                });
+                        if !rel.notes.trim().is_empty() {
+                            ui.collapsing("Что изменилось", |ui| {
+                                ui.label(RichText::new(&rel.notes).small().color(pal().dim));
+                            });
+                        }
+                    },
+                );
             }
             update::State::Downloading { version, percent } => {
-                card(ui, &format!("Загрузка версии {version}"), |ui| {
-                    ui.add(egui::ProgressBar::new(percent / 100.0).show_percentage());
-                });
+                card(
+                    ui,
+                    &format!("Загрузка версии {version}"),
+                    |ui| {
+                        ui.add(egui::ProgressBar::new(percent / 100.0).show_percentage());
+                    },
+                );
             }
             update::State::Ready(v) => {
-                card(ui, &format!("Версия {v} установлена"), |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label("Чтобы пользоваться ею, перезапустите программу.");
-                        if ui.button("Перезапустить сейчас").clicked() {
-                            match update::restart(false) {
-                                Ok(()) => request_quit(&ctx),
-                                Err(e) => self.upd_msg = e,
+                card(
+                    ui,
+                    &format!("Версия {v} установлена"),
+                    |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label("Чтобы пользоваться ею, перезапустите программу.");
+                            if ui.button("Перезапустить сейчас").clicked() {
+                                match update::restart(false) {
+                                    Ok(()) => request_quit(&ctx),
+                                    Err(e) => self.upd_msg = e,
+                                }
                             }
+                        });
+                        if !self.upd_msg.is_empty() {
+                            ui.label(RichText::new(&self.upd_msg).small().color(RED));
                         }
-                    });
-                    if !self.upd_msg.is_empty() {
-                        ui.label(RichText::new(&self.upd_msg).small().color(RED));
-                    }
-                });
+                    },
+                );
             }
             _ => {}
         }
@@ -1249,7 +1530,11 @@ impl App {
                         let m = &self.cfg.mics[i];
                         (m.title(), m.name.trim().to_lowercase(), m.enabled)
                     };
-                    let connected = name.is_empty() || info.in_devices.iter().any(|d| d.to_lowercase().contains(&name));
+                    let connected = name.is_empty()
+                        || info
+                            .in_devices
+                            .iter()
+                            .any(|d| d.to_lowercase().contains(&name));
                     let active = info.active_mic_idx == Some(i);
                     let (col, filled) = if active {
                         (GREEN, true)
@@ -1266,9 +1551,15 @@ impl App {
                     } else {
                         pal().dim
                     };
-                    let btn = egui::Button::new(RichText::new(format!("{}. {}", i + 1, title)).color(text_col))
-                        .fill(if is_sel { pal().accent } else { Color32::from_rgb(38, 38, 52) })
-                        .rounding(8.0);
+                    let btn = egui::Button::new(
+                        RichText::new(format!("{}. {}", i + 1, title)).color(text_col),
+                    )
+                    .fill(if is_sel {
+                        pal().accent
+                    } else {
+                        Color32::from_rgb(38, 38, 52)
+                    })
+                    .rounding(8.0);
                     ui.horizontal(|ui| {
                         dot(ui, col, filled);
                         if ui.add(btn).clicked() {
@@ -1279,19 +1570,27 @@ impl App {
             });
             ui.add_space(4.0);
             let mut added: Option<MicCfg> = None;
-            egui::ComboBox::from_id_salt("mic_add").selected_text("+ Добавить микрофон").show_ui(ui, |ui| {
-                if ui.selectable_label(false, "Микрофон Windows по умолчанию").clicked() {
-                    added = Some(MicCfg::default());
-                }
-                for d in &info.in_devices {
-                    if d.to_lowercase().contains("line") {
-                        continue;
+            egui::ComboBox::from_id_salt("mic_add")
+                .selected_text("+ Добавить микрофон")
+                .show_ui(ui, |ui| {
+                    if ui
+                        .selectable_label(false, "Микрофон Windows по умолчанию")
+                        .clicked()
+                    {
+                        added = Some(MicCfg::default());
                     }
-                    if ui.selectable_label(false, d.as_str()).clicked() {
-                        added = Some(MicCfg { name: d.clone(), ..Default::default() });
+                    for d in &info.in_devices {
+                        if d.to_lowercase().contains("line") {
+                            continue;
+                        }
+                        if ui.selectable_label(false, d.as_str()).clicked() {
+                            added = Some(MicCfg {
+                                name: d.clone(),
+                                ..Default::default()
+                            });
+                        }
                     }
-                }
-            });
+                });
             if let Some(m) = added {
                 self.cfg.mics.push(m);
                 self.mic_sel = self.cfg.mics.len() - 1;
@@ -1369,7 +1668,14 @@ impl App {
         card(ui, "Уровень", |ui| {
             let m = &mut self.cfg.mics[sel];
             sliders(ui, &mut m.volume, &mut m.delay_ms);
-            slider_row(ui, "Усиление на входе", &mut m.input_gain_db, -20.0..=30.0, " дБ", 0.5);
+            slider_row(
+                ui,
+                "Усиление на входе",
+                &mut m.input_gain_db,
+                -20.0..=30.0,
+                " дБ",
+                0.5,
+            );
             ui.checkbox(&mut m.muted, "Микрофон выключен (mute)");
             if is_active {
                 ui.horizontal(|ui| {
@@ -1383,7 +1689,10 @@ impl App {
             let m = &mut self.cfg.mics[sel];
             ui.checkbox(&mut m.invert_phase, "Инвертировать фазу");
             ui.checkbox(&mut m.mono, "Слить в моно");
-            ui.checkbox(&mut m.hpf_on, "Фильтр низких частот (убирает гул и «бубнёж»)");
+            ui.checkbox(
+                &mut m.hpf_on,
+                "Фильтр низких частот (убирает гул и «бубнёж»)",
+            );
             ui.add_enabled_ui(m.hpf_on, |ui| {
                 slider_row(ui, "Частота среза", &mut m.hpf_hz, 20.0..=400.0, " Гц", 5.0);
                 ui.checkbox(&mut m.hpf_steep, "Круче (24 дБ на октаву вместо 12)");
@@ -1430,14 +1739,37 @@ impl App {
             let m = &mut self.cfg.mics[sel];
             ui.checkbox(&mut m.lgate_on, "Глушить микрофон, пока сигнал тише порога");
             ui.add_enabled_ui(m.lgate_on, |ui| {
-                slider_row(ui, "Порог", &mut m.lgate_threshold_db, -70.0..=-10.0, " дБ", 1.0);
-                slider_row(ui, "Удержание", &mut m.lgate_hold_ms, 0.0..=1000.0, " мс", 10.0);
-                slider_row(ui, "Глубина подавления", &mut m.lgate_depth_db, 6.0..=80.0, " дБ", 1.0);
+                slider_row(
+                    ui,
+                    "Порог",
+                    &mut m.lgate_threshold_db,
+                    -70.0..=-10.0,
+                    " дБ",
+                    1.0,
+                );
+                slider_row(
+                    ui,
+                    "Удержание",
+                    &mut m.lgate_hold_ms,
+                    0.0..=1000.0,
+                    " мс",
+                    10.0,
+                );
+                slider_row(
+                    ui,
+                    "Глубина подавления",
+                    &mut m.lgate_depth_db,
+                    6.0..=80.0,
+                    " дБ",
+                    1.0,
+                );
             });
             ui.label(
-                RichText::new("Работает и без шумоподавления: по громкости, а не по распознаванию голоса.")
-                    .small()
-                    .color(pal().dim),
+                RichText::new(
+                    "Работает и без шумоподавления: по громкости, а не по распознаванию голоса.",
+                )
+                .small()
+                .color(pal().dim),
             );
         });
 
@@ -1446,9 +1778,30 @@ impl App {
             let m = &mut self.cfg.mics[sel];
             ui.checkbox(&mut m.eq_on, "Трёхполосный эквалайзер");
             ui.add_enabled_ui(m.eq_on, |ui| {
-                slider_row(ui, "Низкие (200 Гц)", &mut m.eq_low_db, -12.0..=12.0, " дБ", 0.5);
-                slider_row(ui, "Средние (1,5 кГц)", &mut m.eq_mid_db, -12.0..=12.0, " дБ", 0.5);
-                slider_row(ui, "Высокие (6 кГц)", &mut m.eq_high_db, -12.0..=12.0, " дБ", 0.5);
+                slider_row(
+                    ui,
+                    "Низкие (200 Гц)",
+                    &mut m.eq_low_db,
+                    -12.0..=12.0,
+                    " дБ",
+                    0.5,
+                );
+                slider_row(
+                    ui,
+                    "Средние (1,5 кГц)",
+                    &mut m.eq_mid_db,
+                    -12.0..=12.0,
+                    " дБ",
+                    0.5,
+                );
+                slider_row(
+                    ui,
+                    "Высокие (6 кГц)",
+                    &mut m.eq_high_db,
+                    -12.0..=12.0,
+                    " дБ",
+                    0.5,
+                );
                 if ui.small_button("Сбросить полосы").clicked() {
                     m.eq_low_db = 0.0;
                     m.eq_mid_db = 0.0;
@@ -1462,23 +1815,55 @@ impl App {
             let m = &mut self.cfg.mics[sel];
             ui.checkbox(&mut m.comp_on, "Выравнивать громкость (компрессор)");
             ui.add_enabled_ui(m.comp_on, |ui| {
-                slider_row(ui, "Порог", &mut m.comp_threshold_db, -60.0..=0.0, " дБ", 1.0);
-                slider_row(ui, "Степень сжатия", &mut m.comp_ratio, 1.0..=20.0, " : 1", 0.5);
+                slider_row(
+                    ui,
+                    "Порог",
+                    &mut m.comp_threshold_db,
+                    -60.0..=0.0,
+                    " дБ",
+                    1.0,
+                );
+                slider_row(
+                    ui,
+                    "Степень сжатия",
+                    &mut m.comp_ratio,
+                    1.0..=20.0,
+                    " : 1",
+                    0.5,
+                );
                 slider_row(ui, "Атака", &mut m.comp_attack_ms, 1.0..=100.0, " мс", 1.0);
-                slider_row(ui, "Восстановление", &mut m.comp_release_ms, 10.0..=1000.0, " мс", 10.0);
-                slider_row(ui, "Компенсация громкости", &mut m.comp_makeup_db, 0.0..=24.0, " дБ", 0.5);
+                slider_row(
+                    ui,
+                    "Восстановление",
+                    &mut m.comp_release_ms,
+                    10.0..=1000.0,
+                    " мс",
+                    10.0,
+                );
+                slider_row(
+                    ui,
+                    "Компенсация громкости",
+                    &mut m.comp_makeup_db,
+                    0.0..=24.0,
+                    " дБ",
+                    0.5,
+                );
                 if is_active {
                     ui.label(
-                        RichText::new(format!("Сейчас сжимает на {:.1} дБ", shared.mic.comp_gr_db()))
-                            .small()
-                            .color(pal().accent_light),
+                        RichText::new(format!(
+                            "Сейчас сжимает на {:.1} дБ",
+                            shared.mic.comp_gr_db()
+                        ))
+                        .small()
+                        .color(pal().accent_light),
                     );
                 }
             });
         });
 
         ui.add_space(4.0);
-        if ui.button("Сбросить настройки этого микрофона").clicked() {
+        if ui.button("Сбросить настройки этого микрофона").clicked()
+        {
             let m = &mut self.cfg.mics[sel];
             let (name, label, enabled) = (m.name.clone(), m.label.clone(), m.enabled);
             *m = MicCfg::default();
@@ -1505,15 +1890,28 @@ impl App {
         let t = ui.input(|i| i.time) as f32;
         let pulse = 0.5 + 0.5 * (t * 1.6).sin();
         let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 128.0), Sense::hover());
-        donate::gradient_rounded(ui.painter(), rect, 16.0, Color32::from_rgb(255, 77, 141), Color32::from_rgb(124, 92, 255));
-        ui.painter().rect_stroke(rect, 16.0, Stroke::new(1.5_f32, Color32::from_white_alpha(70)));
+        donate::gradient_rounded(
+            ui.painter(),
+            rect,
+            16.0,
+            Color32::from_rgb(255, 77, 141),
+            Color32::from_rgb(124, 92, 255),
+        );
+        ui.painter().rect_stroke(
+            rect,
+            16.0,
+            Stroke::new(1.5_f32, Color32::from_white_alpha(70)),
+        );
         donate::heart(
             ui.painter(),
             rect.right_top() + vec2(-62.0, 64.0),
             26.0 + 3.0 * pulse,
             Color32::from_white_alpha(235),
         );
-        let text_rect = egui::Rect::from_min_max(rect.min + vec2(22.0, 16.0), egui::pos2(rect.max.x - 112.0, rect.max.y - 10.0));
+        let text_rect = egui::Rect::from_min_max(
+            rect.min + vec2(22.0, 16.0),
+            egui::pos2(rect.max.x - 112.0, rect.max.y - 10.0),
+        );
         ui.allocate_new_ui(egui::UiBuilder::new().max_rect(text_rect), |ui| {
             ui.label(RichText::new("Поддержать проект").size(26.0).strong().color(Color32::WHITE));
             ui.add_space(4.0);
@@ -1533,10 +1931,18 @@ impl App {
                 (DonateView::Social, "Мы в сети"),
             ] {
                 let sel = self.donate_view == v;
-                let btn = egui::Button::new(RichText::new(label).strong().color(if sel { Color32::WHITE } else { pal().dim }))
-                    .fill(if sel { Color32::from_rgb(236, 72, 130) } else { pal().card })
-                    .rounding(8.0)
-                    .min_size(vec2(120.0, 28.0));
+                let btn = egui::Button::new(RichText::new(label).strong().color(if sel {
+                    Color32::WHITE
+                } else {
+                    pal().dim
+                }))
+                .fill(if sel {
+                    Color32::from_rgb(236, 72, 130)
+                } else {
+                    pal().card
+                })
+                .rounding(8.0)
+                .min_size(vec2(120.0, 28.0));
                 if ui.add(btn).clicked() {
                     self.donate_view = v;
                 }
@@ -1546,9 +1952,9 @@ impl App {
 
         match self.donate_view {
             DonateView::Support => {
-        // ── QR и кнопка ──
-        card(ui, "DonateX · страница доната", |ui| {
-            ui.horizontal(|ui| {
+                // ── QR и кнопка ──
+                card(ui, "DonateX · страница доната", |ui| {
+                    ui.horizontal(|ui| {
                 if let Some(tex) = &self.tex_donate_qr {
                     let r = ui
                         .add(
@@ -1582,118 +1988,132 @@ impl App {
                     ui.label(RichText::new(donate::DONATE_URL).small().color(pal().dim));
                 });
             });
-        });
-
+                });
             }
             DonateView::Widgets => {
                 let err = self.widgets_err.clone();
-                card(ui, "Цель сбора и топ донатеров", |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        if ui.button("Обновить").clicked() {
-                            self.widgets_reload = true;
-                            if self.widgets.is_none() {
-                                self.widgets_tried = false;
+                card(
+                    ui,
+                    "Цель сбора и топ донатеров",
+                    |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            if ui.button("Обновить").clicked() {
+                                self.widgets_reload = true;
+                                if self.widgets.is_none() {
+                                    self.widgets_tried = false;
+                                }
                             }
-                        }
-                        if ui.button("Цель в браузере").clicked() {
-                            open(donate::GOAL_WIDGET_URL);
-                        }
-                        if ui.button("Топ в браузере").clicked() {
-                            open(donate::TOP_WIDGET_URL);
-                        }
-                    });
-                    ui.add_space(6.0);
-                    if !err.is_empty() {
-                        ui.label(RichText::new("Не удалось показать виджеты внутри программы.").strong().color(YELLOW));
-                        ui.label(RichText::new(err).small().color(pal().dim));
-                        ui.label(
+                            if ui.button("Цель в браузере").clicked() {
+                                open(donate::GOAL_WIDGET_URL);
+                            }
+                            if ui.button("Топ в браузере").clicked() {
+                                open(donate::TOP_WIDGET_URL);
+                            }
+                        });
+                        ui.add_space(6.0);
+                        if !err.is_empty() {
+                            ui.label(
+                                RichText::new("Не удалось показать виджеты внутри программы.")
+                                    .strong()
+                                    .color(YELLOW),
+                            );
+                            ui.label(RichText::new(err).small().color(pal().dim));
+                            ui.label(
                             RichText::new("Для встроенного показа нужен Microsoft Edge WebView2 Runtime (в Windows 11 он уже есть). Пока можно открыть виджеты в браузере кнопками выше.")
                                 .small()
                                 .color(pal().dim),
                         );
-                        if ui.button("Скачать WebView2 Runtime").clicked() {
-                            open("https://developer.microsoft.com/microsoft-edge/webview2/");
-                        }
-                    } else {
-                        let w = ((ui.available_width() - 12.0) / 2.0).max(200.0);
-                        ui.horizontal(|ui| {
-                            for (i, title) in ["Цель сбора", "Топ донатеров"].iter().enumerate() {
-                                ui.vertical(|ui| {
-                                    ui.label(RichText::new(*title).strong());
-                                    let (rect, _) = ui.allocate_exact_size(vec2(w, 300.0), Sense::hover());
-                                    ui.painter().rect_filled(rect, 10.0, pal().card);
-                                    ui.painter().text(
-                                        rect.center(),
-                                        egui::Align2::CENTER_CENTER,
-                                        "Загрузка…",
-                                        egui::FontId::proportional(14.0),
-                                        pal().dim,
-                                    );
-                                    // окно WebView ставится только если область целиком видна (не уехала при прокрутке)
-                                    if ui.clip_rect().contains_rect(rect) {
-                                        self.widget_rects[i] = Some(rect);
-                                    }
-                                });
+                            if ui.button("Скачать WebView2 Runtime").clicked() {
+                                open("https://developer.microsoft.com/microsoft-edge/webview2/");
                             }
-                        });
-                        ui.label(
+                        } else {
+                            let w = ((ui.available_width() - 12.0) / 2.0).max(200.0);
+                            ui.horizontal(|ui| {
+                                for (i, title) in ["Цель сбора", "Топ донатеров"].iter().enumerate()
+                                {
+                                    ui.vertical(|ui| {
+                                        ui.label(RichText::new(*title).strong());
+                                        let (rect, _) =
+                                            ui.allocate_exact_size(vec2(w, 300.0), Sense::hover());
+                                        ui.painter().rect_filled(rect, 10.0, pal().card);
+                                        ui.painter().text(
+                                            rect.center(),
+                                            egui::Align2::CENTER_CENTER,
+                                            "Загрузка…",
+                                            egui::FontId::proportional(14.0),
+                                            pal().dim,
+                                        );
+                                        // окно WebView ставится только если область целиком видна (не уехала при прокрутке)
+                                        if ui.clip_rect().contains_rect(rect) {
+                                            self.widget_rects[i] = Some(rect);
+                                        }
+                                    });
+                                }
+                            });
+                            ui.label(
                             RichText::new("Это страницы DonateX в реальном времени. Нужен доступ в интернет.")
                                 .small()
                                 .color(pal().dim),
                         );
-                    }
-                });
+                        }
+                    },
+                );
             }
             DonateView::Social => {
-        // ── наши платформы ──
-        card(ui, "Мы в сети", |ui| {
-            for (i, p) in donate::PLATFORMS.iter().enumerate() {
-                ui.horizontal(|ui| {
-                    if let Some(Some(tex)) = self.tex_platforms.get(i) {
-                        let sz = tex.size_vec2();
-                        let h = 170.0_f32;
-                        let r = ui
-                            .add(
-                                egui::Image::from_texture((tex.id(), sz))
-                                    .fit_to_exact_size(vec2(h * sz.x / sz.y, h))
-                                    .rounding(12.0)
-                                    .sense(Sense::click()),
-                            )
-                            .on_hover_cursor(egui::CursorIcon::PointingHand)
-                            .on_hover_text(format!("Открыть {}", p.url));
-                        if r.clicked() {
-                            open(p.url);
-                        }
+                // ── наши платформы ──
+                card(ui, "Мы в сети", |ui| {
+                    for (i, p) in donate::PLATFORMS.iter().enumerate() {
+                        ui.horizontal(|ui| {
+                            if let Some(Some(tex)) = self.tex_platforms.get(i) {
+                                let sz = tex.size_vec2();
+                                let h = 170.0_f32;
+                                let r = ui
+                                    .add(
+                                        egui::Image::from_texture((tex.id(), sz))
+                                            .fit_to_exact_size(vec2(h * sz.x / sz.y, h))
+                                            .rounding(12.0)
+                                            .sense(Sense::click()),
+                                    )
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .on_hover_text(format!("Открыть {}", p.url));
+                                if r.clicked() {
+                                    open(p.url);
+                                }
+                            }
+                            ui.vertical(|ui| {
+                                ui.label(RichText::new(p.name).size(18.0).strong());
+                                ui.label(RichText::new(p.handle).color(pal().accent_light));
+                                ui.add_space(6.0);
+                                if ui.button("Открыть профиль").clicked() {
+                                    open(p.url);
+                                }
+                            });
+                        });
                     }
-                    ui.vertical(|ui| {
-                        ui.label(RichText::new(p.name).size(18.0).strong());
-                        ui.label(RichText::new(p.handle).color(pal().accent_light));
-                        ui.add_space(6.0);
-                        if ui.button("Открыть профиль").clicked() {
-                            open(p.url);
-                        }
-                    });
                 });
-            }
-        });
             }
         }
     }
 
     /// Сохранить выбранный голос как новый пресет.
     fn voice_duplicate(&mut self) {
-        let Some(v) = self.cfg.voices.iter().find(|v| v.id == self.cfg.voice_active).cloned() else {
+        let Some(v) = self
+            .cfg
+            .voices
+            .iter()
+            .find(|v| v.id == self.cfg.voice_active)
+            .cloned()
+        else {
             return;
         };
         let mut n = 1;
-        let mut id = String::new();
-        loop {
-            id = format!("user-{n}");
-            if !self.cfg.voices.iter().any(|x| x.id == id) {
-                break;
+        let id = loop {
+            let candidate = format!("user-{n}");
+            if !self.cfg.voices.iter().any(|x| x.id == candidate) {
+                break candidate;
             }
             n += 1;
-        }
+        };
         let mut c = v;
         c.id = id.clone();
         c.name = format!("{} (копия)", c.name);
@@ -1708,7 +2128,11 @@ impl App {
             let v = &self.cfg.voices[idx];
             (v.id.clone(), v.name.clone(), v.builtin, v.base.clone())
         };
-        let key = if base.is_empty() { id.clone() } else { base.clone() };
+        let key = if base.is_empty() {
+            id.clone()
+        } else {
+            base.clone()
+        };
         let mut d = config::default_voice(&key).unwrap_or_default();
         d.id = id;
         d.name = name;
@@ -1737,7 +2161,12 @@ impl App {
                 .color(pal().dim),
             );
             ui.add_space(4.0);
-            let ids: Vec<(String, String)> = self.cfg.voices.iter().map(|v| (v.id.clone(), v.name.clone())).collect();
+            let ids: Vec<(String, String)> = self
+                .cfg
+                .voices
+                .iter()
+                .map(|v| (v.id.clone(), v.name.clone()))
+                .collect();
             let enabled = self.cfg.voice_enabled;
             ui.horizontal_wrapped(|ui| {
                 for (id, name) in &ids {
@@ -1758,7 +2187,14 @@ impl App {
                     ui.painter().rect_stroke(
                         rect,
                         10.0,
-                        Stroke::new(1.0_f32, if active { pal().accent_light } else { pal().border }),
+                        Stroke::new(
+                            1.0_f32,
+                            if active {
+                                pal().accent_light
+                            } else {
+                                pal().border
+                            },
+                        ),
                     );
                     ui.painter().text(
                         rect.center(),
@@ -1768,9 +2204,16 @@ impl App {
                         Color32::WHITE,
                     );
                     if active && enabled {
-                        ui.painter().circle_filled(rect.right_top() + vec2(-10.0, 10.0), 4.0, GREEN);
+                        ui.painter().circle_filled(
+                            rect.right_top() + vec2(-10.0, 10.0),
+                            4.0,
+                            GREEN,
+                        );
                     }
-                    if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                    if resp
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                    {
                         self.cfg.voice_active = id.clone();
                     }
                 }
@@ -1780,7 +2223,8 @@ impl App {
                 if ui.button("Сохранить как новый пресет").clicked() {
                     self.voice_duplicate();
                 }
-                if ui.button("Сбросить все стандартные голоса").clicked() {
+                if ui.button("Сбросить все стандартные голоса").clicked()
+                {
                     for v in self.cfg.voices.iter_mut().filter(|v| v.builtin) {
                         if let Some(d) = config::default_voice(&v.id) {
                             *v = d;
@@ -1790,7 +2234,12 @@ impl App {
             });
         });
 
-        let Some(idx) = self.cfg.voices.iter().position(|v| v.id == self.cfg.voice_active) else {
+        let Some(idx) = self
+            .cfg
+            .voices
+            .iter()
+            .position(|v| v.id == self.cfg.voice_active)
+        else {
             return;
         };
         let title = format!("Голос · {}", self.cfg.voices[idx].name);
@@ -1802,7 +2251,9 @@ impl App {
                     ui.label(RichText::new("Стандартный голос").small().color(pal().dim));
                 } else {
                     ui.label("Название");
-                    ui.add(TextEdit::singleline(&mut self.cfg.voices[idx].name).desired_width(180.0));
+                    ui.add(
+                        TextEdit::singleline(&mut self.cfg.voices[idx].name).desired_width(180.0),
+                    );
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if !self.cfg.voices[idx].builtin && ui.button("Удалить").clicked() {
@@ -1817,17 +2268,62 @@ impl App {
 
         card(ui, "Высота и тембр", |ui| {
             let v = &mut self.cfg.voices[idx];
-            slider_row(ui, "Высота голоса", &mut v.pitch_st, -24.0..=24.0, " полутонов", 0.5);
-            slider_row(ui, "Вибрато, частота", &mut v.vibrato_hz, 0.0..=12.0, " Гц", 0.1);
-            slider_row(ui, "Вибрато, глубина", &mut v.vibrato_cents, 0.0..=100.0, " цент", 1.0);
-            slider_row(ui, "Низкие (200 Гц)", &mut v.tone_low_db, -12.0..=12.0, " дБ", 0.5);
-            slider_row(ui, "Средние (1,5 кГц)", &mut v.tone_mid_db, -12.0..=12.0, " дБ", 0.5);
-            slider_row(ui, "Высокие (6 кГц)", &mut v.tone_high_db, -12.0..=12.0, " дБ", 0.5);
+            slider_row(
+                ui,
+                "Высота голоса",
+                &mut v.pitch_st,
+                -24.0..=24.0,
+                " полутонов",
+                0.5,
+            );
+            slider_row(
+                ui,
+                "Вибрато, частота",
+                &mut v.vibrato_hz,
+                0.0..=12.0,
+                " Гц",
+                0.1,
+            );
+            slider_row(
+                ui,
+                "Вибрато, глубина",
+                &mut v.vibrato_cents,
+                0.0..=100.0,
+                " цент",
+                1.0,
+            );
+            slider_row(
+                ui,
+                "Низкие (200 Гц)",
+                &mut v.tone_low_db,
+                -12.0..=12.0,
+                " дБ",
+                0.5,
+            );
+            slider_row(
+                ui,
+                "Средние (1,5 кГц)",
+                &mut v.tone_mid_db,
+                -12.0..=12.0,
+                " дБ",
+                0.5,
+            );
+            slider_row(
+                ui,
+                "Высокие (6 кГц)",
+                &mut v.tone_high_db,
+                -12.0..=12.0,
+                " дБ",
+                0.5,
+            );
         });
 
         card(ui, "Автотюн", |ui| {
             let v = &mut self.cfg.voices[idx];
-            ui.checkbox(&mut v.autotune, "Подтягивать голос к нотам выбранного строя");
+            ui.checkbox(
+                &mut v.autotune,
+                "Подтягивать голос к нотам выбранного строя",
+            );
             ui.add_enabled_ui(v.autotune, |ui| {
                 ui.horizontal(|ui| {
                     ui.label("Тональность");
@@ -1861,18 +2357,83 @@ impl App {
 
         card(ui, "Эффекты", |ui| {
             let v = &mut self.cfg.voices[idx];
-            slider_row(ui, "Робот, частота (0 — выкл)", &mut v.robot_hz, 0.0..=300.0, " Гц", 1.0);
+            slider_row(
+                ui,
+                "Робот, частота (0 — выкл)",
+                &mut v.robot_hz,
+                0.0..=300.0,
+                " Гц",
+                1.0,
+            );
             pct_row(ui, "Робот, сила", &mut v.robot_mix, 0.0..=1.0);
-            slider_row(ui, "Металл, задержка (0 — выкл)", &mut v.comb_ms, 0.0..=20.0, " мс", 0.5);
+            slider_row(
+                ui,
+                "Металл, задержка (0 — выкл)",
+                &mut v.comb_ms,
+                0.0..=20.0,
+                " мс",
+                0.5,
+            );
             pct_row(ui, "Металл, отзвук", &mut v.comb_fb, 0.0..=0.9);
-            slider_row(ui, "Огрубление, частота (1 — выкл)", &mut v.crush_div, 1.0..=16.0, " ×", 1.0);
-            slider_row(ui, "Огрубление, разрядность (16 — выкл)", &mut v.crush_bits, 4.0..=16.0, " бит", 1.0);
-            slider_row(ui, "Срез низов (0 — выкл)", &mut v.hp_hz, 0.0..=1000.0, " Гц", 10.0);
-            slider_row(ui, "Срез верхов (0 — выкл)", &mut v.lp_hz, 0.0..=12000.0, " Гц", 100.0);
+            slider_row(
+                ui,
+                "Огрубление, частота (1 — выкл)",
+                &mut v.crush_div,
+                1.0..=16.0,
+                " ×",
+                1.0,
+            );
+            slider_row(
+                ui,
+                "Огрубление, разрядность (16 — выкл)",
+                &mut v.crush_bits,
+                4.0..=16.0,
+                " бит",
+                1.0,
+            );
+            slider_row(
+                ui,
+                "Реверберация и хорус",
+                &mut v.space,
+                0.0..=1.0,
+                "",
+                0.01,
+            );
+            slider_row(ui, "Цифровые провалы", &mut v.glitch, 0.0..=1.0, "", 0.01);
+            slider_row(
+                ui,
+                "Срез низов (0 — выкл)",
+                &mut v.hp_hz,
+                0.0..=1000.0,
+                " Гц",
+                10.0,
+            );
+            slider_row(
+                ui,
+                "Срез верхов (0 — выкл)",
+                &mut v.lp_hz,
+                0.0..=12000.0,
+                " Гц",
+                100.0,
+            );
             slider_row(ui, "Искажение", &mut v.drive_db, 0.0..=40.0, " дБ", 0.5);
-            slider_row(ui, "Тремоло, частота", &mut v.trem_hz, 0.0..=60.0, " Гц", 0.5);
+            slider_row(
+                ui,
+                "Тремоло, частота",
+                &mut v.trem_hz,
+                0.0..=60.0,
+                " Гц",
+                0.5,
+            );
             pct_row(ui, "Тремоло, глубина", &mut v.trem_depth, 0.0..=1.0);
-            slider_row(ui, "Шум (−90 — выкл)", &mut v.noise_db, -90.0..=-20.0, " дБ", 1.0);
+            slider_row(
+                ui,
+                "Шум (−90 — выкл)",
+                &mut v.noise_db,
+                -90.0..=-20.0,
+                " дБ",
+                1.0,
+            );
             ui.checkbox(&mut v.noise_speaking, "Шум только пока вы говорите");
             ui.checkbox(&mut v.beeps, "Сигналы рации в начале и в конце фразы");
         });
@@ -1880,7 +2441,14 @@ impl App {
         card(ui, "Итог", |ui| {
             let v = &mut self.cfg.voices[idx];
             pct_row(ui, "Эффект / исходный голос", &mut v.wet, 0.0..=1.0);
-            slider_row(ui, "Громкость голоса", &mut v.out_db, -24.0..=12.0, " дБ", 0.5);
+            slider_row(
+                ui,
+                "Громкость голоса",
+                &mut v.out_db,
+                -24.0..=12.0,
+                " дБ",
+                0.5,
+            );
         });
 
         if reset {
@@ -1888,13 +2456,21 @@ impl App {
         }
         if delete {
             self.cfg.voices.remove(idx);
-            self.cfg.voice_active = self.cfg.voices.first().map(|v| v.id.clone()).unwrap_or_default();
+            self.cfg.voice_active = self
+                .cfg
+                .voices
+                .first()
+                .map(|v| v.id.clone())
+                .unwrap_or_default();
         }
     }
 
     fn ui_binds(&mut self, ui: &mut egui::Ui) {
-        card(ui, "Бинды · глобальные горячие клавиши", |ui| {
-            ui.label(
+        card(
+            ui,
+            "Бинды · глобальные горячие клавиши",
+            |ui| {
+                ui.label(
                 RichText::new(
                     "Работают в любых окнах и играх, даже когда программа свёрнута в трей. \
                      Сочетания с Ctrl / Alt / Shift, например Ctrl+Alt+M. Бинды на звуки задаются на вкладке Soundpad.",
@@ -1902,52 +2478,61 @@ impl App {
                 .small()
                 .color(pal().dim),
             );
-            ui.add_space(4.0);
-            let opts = bind_actions(&self.cfg);
-            let n = self.cfg.binds.len();
-            if n == 0 {
-                ui.label(RichText::new("Биндов пока нет.").color(pal().dim));
-            }
-            let mut remove: Option<usize> = None;
-            for i in 0..n {
-                ui.horizontal(|ui| {
-                    let cur = self.cfg.binds[i].action.clone();
-                    egui::ComboBox::from_id_salt(("bind_act", i))
-                        .width(250.0)
-                        .selected_text(action_label(&self.cfg, &cur))
-                        .show_ui(ui, |ui| {
-                            for (id, label) in &opts {
-                                if ui.selectable_label(cur == *id, label).clicked() {
-                                    self.cfg.binds[i].action = id.clone();
+                ui.add_space(4.0);
+                let opts = bind_actions(&self.cfg);
+                let n = self.cfg.binds.len();
+                if n == 0 {
+                    ui.label(RichText::new("Биндов пока нет.").color(pal().dim));
+                }
+                let mut remove: Option<usize> = None;
+                for i in 0..n {
+                    ui.horizontal(|ui| {
+                        let cur = self.cfg.binds[i].action.clone();
+                        egui::ComboBox::from_id_salt(("bind_act", i))
+                            .width(250.0)
+                            .selected_text(action_label(&self.cfg, &cur))
+                            .show_ui(ui, |ui| {
+                                for (id, label) in &opts {
+                                    if ui.selectable_label(cur == *id, label).clicked() {
+                                        self.cfg.binds[i].action = id.clone();
+                                    }
                                 }
+                            });
+                        let key = self.cfg.binds[i].key.clone();
+                        self.key_button(ui, Target::Bind(i), &key);
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if icon_btn(ui, Ic::Close) {
+                                remove = Some(i);
                             }
                         });
-                    let key = self.cfg.binds[i].key.clone();
-                    self.key_button(ui, Target::Bind(i), &key);
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if icon_btn(ui, Ic::Close) {
-                            remove = Some(i);
-                        }
                     });
-                });
-            }
-            if let Some(i) = remove {
-                self.cfg.binds.remove(i);
-                self.capture = None;
-            }
-            ui.add_space(4.0);
-            if ui.button("+ Добавить бинд").clicked() {
-                self.cfg.binds.push(BindCfg::default());
-            }
-            if !self.capture_msg.is_empty() {
-                ui.label(RichText::new(&self.capture_msg).small().color(YELLOW));
-            }
-        });
+                }
+                if let Some(i) = remove {
+                    self.cfg.binds.remove(i);
+                    self.capture = None;
+                }
+                ui.add_space(4.0);
+                if ui.button("+ Добавить бинд").clicked() {
+                    self.cfg.binds.push(BindCfg::default());
+                }
+                if !self.capture_msg.is_empty() {
+                    ui.label(RichText::new(&self.capture_msg).small().color(YELLOW));
+                }
+            },
+        );
         for m in &self.hk_msgs {
-            ui.label(RichText::new(format!("Бинд не работает: {m}")).small().color(YELLOW));
+            ui.label(
+                RichText::new(format!("Бинд не работает: {m}"))
+                    .small()
+                    .color(YELLOW),
+            );
         }
         if self.hk.is_none() {
-            ui.label(RichText::new("Глобальные горячие клавиши недоступны в этой системе.").small().color(RED));
+            ui.label(
+                RichText::new("Глобальные горячие клавиши недоступны в этой системе.")
+                    .small()
+                    .color(RED),
+            );
         }
     }
 
@@ -1957,59 +2542,83 @@ impl App {
         let ctx = ui.ctx().clone();
 
         // ── Выход ──
-        card(ui, "Выход · виртуальный кабель", |ui| {
-            ui.horizontal(|ui| {
-                ui.label("Имя содержит:");
-                ui.add(TextEdit::singleline(&mut self.cfg.output).desired_width(190.0));
-                egui::ComboBox::from_id_salt("out_pick").selected_text("Выбрать…").show_ui(ui, |ui| {
-                    for d in &info.out_devices {
-                        if ui.selectable_label(false, d).clicked() {
-                            self.cfg.output = d.clone();
-                        }
-                    }
+        card(
+            ui,
+            "Выход · виртуальный кабель",
+            |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("Имя содержит:");
+                    ui.add(TextEdit::singleline(&mut self.cfg.output).desired_width(190.0));
+                    egui::ComboBox::from_id_salt("out_pick")
+                        .selected_text("Выбрать…")
+                        .show_ui(ui, |ui| {
+                            for d in &info.out_devices {
+                                if ui.selectable_label(false, d).clicked() {
+                                    self.cfg.output = d.clone();
+                                }
+                            }
+                        });
                 });
-            });
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("Итоговый уровень").small().color(pal().dim));
-                meter(ui, shared.out_level(), ui.available_width());
-            });
-        });
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Итоговый уровень").small().color(pal().dim));
+                    meter(ui, shared.out_level(), ui.available_width());
+                });
+            },
+        );
 
         // ── Прослушивание ──
-        card(ui, "Прослушивание · что уходит в Line 2", |ui| {
-            ui.checkbox(&mut self.cfg.monitor_on, "Слышать итоговый микс в этом устройстве");
-            ui.horizontal(|ui| {
-                ui.label("Устройство:");
-                ui.add(TextEdit::singleline(&mut self.cfg.monitor_device).desired_width(190.0));
-                egui::ComboBox::from_id_salt("mon_pick").selected_text("Выбрать…").show_ui(ui, |ui| {
-                    for d in &info.out_devices {
-                        if ui.selectable_label(false, d).clicked() {
-                            self.cfg.monitor_device = d.clone();
-                        }
-                    }
-                });
-            });
-            ui.horizontal(|ui| {
-                ui.label("Громкость");
-                ui.add(
-                    egui::Slider::new(&mut self.cfg.monitor_volume, 0.0..=5.0)
-                        .custom_formatter(|v, _| format!("{:.0}%", v * 100.0))
-                        .custom_parser(|s| s.trim().trim_end_matches('%').parse::<f64>().ok().map(|x| x / 100.0)),
+        card(
+            ui,
+            "Прослушивание · что уходит в Line 2",
+            |ui| {
+                ui.checkbox(
+                    &mut self.cfg.monitor_on,
+                    "Слышать итоговый микс в этом устройстве",
                 );
-            });
-            if !info.monitor_status.is_empty() {
-                ui.label(RichText::new(&info.monitor_status).small().color(pal().dim));
-            }
-            ui.label(
+                ui.horizontal(|ui| {
+                    ui.label("Устройство:");
+                    ui.add(TextEdit::singleline(&mut self.cfg.monitor_device).desired_width(190.0));
+                    egui::ComboBox::from_id_salt("mon_pick")
+                        .selected_text("Выбрать…")
+                        .show_ui(ui, |ui| {
+                            for d in &info.out_devices {
+                                if ui.selectable_label(false, d).clicked() {
+                                    self.cfg.monitor_device = d.clone();
+                                }
+                            }
+                        });
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Громкость");
+                    ui.add(
+                        egui::Slider::new(&mut self.cfg.monitor_volume, 0.0..=5.0)
+                            .custom_formatter(|v, _| format!("{:.0}%", v * 100.0))
+                            .custom_parser(|s| {
+                                s.trim()
+                                    .trim_end_matches('%')
+                                    .parse::<f64>()
+                                    .ok()
+                                    .map(|x| x / 100.0)
+                            }),
+                    );
+                });
+                if !info.monitor_status.is_empty() {
+                    ui.label(RichText::new(&info.monitor_status).small().color(pal().dim));
+                }
+                ui.label(
                 RichText::new("Музыка в наушниках играет ещё и напрямую, поэтому здесь она может звучать с эхом — для проверки баланса это нормально.")
                     .small()
                     .color(pal().dim),
             );
-        });
+            },
+        );
 
         // ── Soundpad ──
         card(ui, "Soundpad", |ui| {
-            ui.checkbox(&mut self.cfg.pad_exclusive, "Новый звук останавливает предыдущий (по умолчанию)");
+            ui.checkbox(
+                &mut self.cfg.pad_exclusive,
+                "Новый звук останавливает предыдущий (по умолчанию)",
+            );
             ui.label(
                 RichText::new("Для отдельного звука можно выбрать другой режим: правый клик по плитке или список → «Режим».")
                     .small()
@@ -2029,7 +2638,13 @@ impl App {
                 ui.add(
                     egui::Slider::new(&mut self.cfg.pad_default_volume, 0.0..=3.0)
                         .custom_formatter(|v, _| format!("{:.0}%", v * 100.0))
-                        .custom_parser(|s| s.trim().trim_end_matches('%').parse::<f64>().ok().map(|x| x / 100.0)),
+                        .custom_parser(|s| {
+                            s.trim()
+                                .trim_end_matches('%')
+                                .parse::<f64>()
+                                .ok()
+                                .map(|x| x / 100.0)
+                        }),
                 );
             });
         });
@@ -2041,7 +2656,14 @@ impl App {
                     let (rect, resp) = ui.allocate_exact_size(vec2(112.0, 34.0), Sense::click());
                     let painter = ui.painter();
                     painter.rect_filled(rect, 8.0, p.card);
-                    painter.rect_stroke(rect, 8.0, Stroke::new(if sel { 2.0_f32 } else { 1.0_f32 }, if sel { p.accent_light } else { p.border }));
+                    painter.rect_stroke(
+                        rect,
+                        8.0,
+                        Stroke::new(
+                            if sel { 2.0_f32 } else { 1.0_f32 },
+                            if sel { p.accent_light } else { p.border },
+                        ),
+                    );
                     painter.circle_filled(rect.left_center() + vec2(18.0, 0.0), 8.0, p.accent);
                     painter.text(
                         rect.left_center() + vec2(34.0, 0.0),
@@ -2067,11 +2689,16 @@ impl App {
                 .color(pal().dim),
             );
             ui.horizontal(|ui| {
-                ui.add(TextEdit::singleline(&mut self.profile_name).hint_text("имя профиля").desired_width(180.0));
+                ui.add(
+                    TextEdit::singleline(&mut self.profile_name)
+                        .hint_text("имя профиля")
+                        .desired_width(180.0),
+                );
                 if ui.button("Сохранить как профиль").clicked() {
                     match self.cfg.save_profile(&self.profile_name) {
                         Ok(()) => {
-                            self.io_msg = format!("Профиль «{}» сохранён", self.profile_name.trim());
+                            self.io_msg =
+                                format!("Профиль «{}» сохранён", self.profile_name.trim());
                             self.profiles = Config::list_profiles();
                         }
                         Err(e) => self.io_msg = format!("Не удалось сохранить: {e}"),
@@ -2115,7 +2742,10 @@ impl App {
                         .add_filter("Конфиг Voice Mixer", &["toml"])
                         .save_file()
                     {
-                        let res = self.cfg.to_toml_string().and_then(|s| std::fs::write(&path, s).map_err(|e| e.to_string()));
+                        let res = self
+                            .cfg
+                            .to_toml_string()
+                            .and_then(|s| std::fs::write(&path, s).map_err(|e| e.to_string()));
                         self.io_msg = match res {
                             Ok(()) => format!("Экспортировано: {}", path.display()),
                             Err(e) => format!("Не удалось экспортировать: {e}"),
@@ -2123,8 +2753,13 @@ impl App {
                     }
                 }
                 if ui.button("Импорт из файла…").clicked() {
-                    if let Some(path) = rfd::FileDialog::new().add_filter("Конфиг Voice Mixer", &["toml"]).pick_file() {
-                        let res = std::fs::read_to_string(&path).map_err(|e| e.to_string()).and_then(|s| Config::from_toml_str(&s));
+                    if let Some(path) = rfd::FileDialog::new()
+                        .add_filter("Конфиг Voice Mixer", &["toml"])
+                        .pick_file()
+                    {
+                        let res = std::fs::read_to_string(&path)
+                            .map_err(|e| e.to_string())
+                            .and_then(|s| Config::from_toml_str(&s));
                         match res {
                             Ok(mut c) => {
                                 c.running = self.cfg.running;
@@ -2137,13 +2772,19 @@ impl App {
                 }
             });
             if !self.io_msg.is_empty() {
-                ui.label(RichText::new(&self.io_msg).small().color(pal().accent_light));
+                ui.label(
+                    RichText::new(&self.io_msg)
+                        .small()
+                        .color(pal().accent_light),
+                );
             }
         });
 
         card(ui, "Диагностика", |ui| {
             let (ws, private) = proc_mem_mb();
-            ui.label(format!("Память процесса: {ws} МБ, из них приватная {private} МБ"));
+            ui.label(format!(
+                "Память процесса: {ws} МБ, из них приватная {private} МБ"
+            ));
             ui.label(format!(
                 "Кэш звуков Soundpad: {:.0} МБ из {} МБ",
                 self.shared.pad.cache_bytes() as f64 / 1_048_576.0,
@@ -2171,23 +2812,49 @@ impl App {
                 update::State::Checking => "Проверка…".to_string(),
                 update::State::UpToDate => "У вас последняя версия".to_string(),
                 update::State::Available(r) => format!("Доступна версия {}", r.version),
-                update::State::Downloading { version, percent } => format!("Загрузка {version}: {percent:.0}%"),
+                update::State::Downloading { version, percent } => {
+                    format!("Загрузка {version}: {percent:.0}%")
+                }
                 update::State::Ready(v) => format!("Версия {v} установлена, нужен перезапуск"),
                 update::State::Error(e) => format!("Ошибка: {e}"),
             };
             ui.label(RichText::new(status).color(pal().accent_light));
             if ui.button("Проверить сейчас").clicked() {
                 self.upd_dismissed.clear();
+                self.upd_msg.clear();
                 self.upd.check(ctx.clone());
             }
-            ui.checkbox(&mut self.cfg.update_check, "Проверять обновления при запуске и раз в 6 часов");
+            if matches!(self.upd.get(), update::State::Error(_)) {
+                ui.hyperlink_to(
+                    "Открыть релизы на GitHub",
+                    format!("https://github.com/{}/releases/latest", update::REPO),
+                );
+            }
+            ui.checkbox(
+                &mut self.cfg.update_check,
+                "Проверять обновления при запуске и раз в 6 часов",
+            );
             ui.horizontal(|ui| {
                 ui.label("Установка");
-                let sel = if self.cfg.update_mode == "auto" { "автоматически" } else { "спрашивать" };
-                egui::ComboBox::from_id_salt("upd_mode").selected_text(sel).show_ui(ui, |ui| {
-                    ui.selectable_value(&mut self.cfg.update_mode, "ask".to_string(), "спрашивать");
-                    ui.selectable_value(&mut self.cfg.update_mode, "auto".to_string(), "автоматически");
-                });
+                let sel = if self.cfg.update_mode == "auto" {
+                    "автоматически"
+                } else {
+                    "спрашивать"
+                };
+                egui::ComboBox::from_id_salt("upd_mode")
+                    .selected_text(sel)
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(
+                            &mut self.cfg.update_mode,
+                            "ask".to_string(),
+                            "спрашивать",
+                        );
+                        ui.selectable_value(
+                            &mut self.cfg.update_mode,
+                            "auto".to_string(),
+                            "автоматически",
+                        );
+                    });
             });
             ui.label(
                 RichText::new(
@@ -2202,12 +2869,23 @@ impl App {
 
         // ── Настройки ──
         card(ui, "Настройки", |ui| {
-            if ui.checkbox(&mut self.autostart, "Запускать вместе с Windows (свёрнутым в трей)").changed() {
+            if ui
+                .checkbox(
+                    &mut self.autostart,
+                    "Запускать вместе с Windows (свёрнутым в трей)",
+                )
+                .changed()
+            {
                 set_autostart(self.autostart);
             }
-            ui.checkbox(&mut self.cfg.tray_on_close, "Закрытие окна сворачивает в трей");
+            ui.checkbox(
+                &mut self.cfg.tray_on_close,
+                "Закрытие окна сворачивает в трей",
+            );
             ui.label(
-                RichText::new("Конфиг: %APPDATA%\\VoiceMixer\\config.toml").small().color(pal().dim),
+                RichText::new("Конфиг: %APPDATA%\\VoiceMixer\\config.toml")
+                    .small()
+                    .color(pal().dim),
             );
         });
     }
@@ -2256,7 +2934,11 @@ impl eframe::App for App {
         }
 
         // заранее декодируем звуки, когда стала известна частота вывода
-        let rate = self.shared.pad.rate.load(std::sync::atomic::Ordering::Relaxed);
+        let rate = self
+            .shared
+            .pad
+            .rate
+            .load(std::sync::atomic::Ordering::Relaxed);
         if rate != 0 && rate != self.preloaded_rate {
             self.preloaded_rate = rate;
             for s in self.cfg.sounds.iter().filter(|s| !s.key.is_empty()) {
@@ -2266,6 +2948,16 @@ impl eframe::App for App {
 
         let minimized = ctx.input(|i| i.viewport().minimized).unwrap_or(false);
         let visible = VISIBLE.load(Ordering::Relaxed) && !minimized;
+        let first_frame = std::mem::replace(&mut self.first_frame, false);
+        if first_frame && !visible && self.tray.is_none() {
+            // Не оставляем пользователя со скрытым окном, если Explorer ещё не создал трей.
+            show_window(ctx);
+        }
+        if visible && !self.was_visible {
+            // После восстановления рисуем ещё один кадр: размер поверхности/DPI могут обновиться позже.
+            ctx.request_repaint_after(Duration::from_millis(32));
+        }
+        self.was_visible = visible;
         // встроенные виджеты создаём один раз, когда впервые открыт раздел с ними
         if visible
             && self.tab == Tab::Donate
@@ -2288,7 +2980,8 @@ impl eframe::App for App {
             }
         }
         self.widget_rects = [None, None];
-        if visible {
+        // Подготовить настоящий кадр Glow даже при старте со скрытым viewport.
+        if visible || first_frame {
             egui::CentralPanel::default()
                 .frame(egui::Frame::none().fill(pal().bg).inner_margin(16.0))
                 .show(ctx, |ui| {
@@ -2298,7 +2991,8 @@ impl eframe::App for App {
                 });
         }
         // поставить встроенные виджеты на свои места (или скрыть, если раздел закрыт)
-        let show_widgets = visible && self.tab == Tab::Donate && self.donate_view == DonateView::Widgets;
+        let show_widgets =
+            visible && self.tab == Tab::Donate && self.donate_view == DonateView::Widgets;
         if self.widgets_reload {
             self.widgets_reload = false;
             if let Some(w) = &self.widgets {
@@ -2308,7 +3002,11 @@ impl eframe::App for App {
         if let Some(w) = self.widgets.as_mut() {
             let ppp = ctx.pixels_per_point();
             for i in 0..2 {
-                let r = if show_widgets { self.widget_rects[i] } else { None };
+                let r = if show_widgets {
+                    self.widget_rects[i]
+                } else {
+                    None
+                };
                 w.place(i, r, ppp);
             }
         }
@@ -2363,7 +3061,11 @@ impl eframe::App for App {
         let playing = self.shared.pad.playing() > 0;
         let ms = if !visible {
             1500
-        } else if self.tab == Tab::Mixer || self.tab == Tab::Donate || self.capture.is_some() || playing {
+        } else if self.tab == Tab::Mixer
+            || self.tab == Tab::Donate
+            || self.capture.is_some()
+            || playing
+        {
             60
         } else {
             250
@@ -2377,17 +3079,30 @@ fn card(ui: &mut egui::Ui, title: &str, add: impl FnOnce(&mut egui::Ui)) {
         .fill(pal().card)
         .rounding(12.0)
         .stroke(Stroke::new(1.0_f32, pal().border))
-        .inner_margin(egui::Margin { left: 18.0, right: 14.0, top: 14.0, bottom: 14.0 })
+        .inner_margin(egui::Margin {
+            left: 18.0,
+            right: 14.0,
+            top: 14.0,
+            bottom: 14.0,
+        })
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.label(RichText::new(title).size(15.0).strong().color(pal().accent_light));
+            ui.label(
+                RichText::new(title)
+                    .size(15.0)
+                    .strong()
+                    .color(pal().accent_light),
+            );
             ui.add_space(6.0);
             add(ui);
         });
     // акцентная полоска слева от заголовка
     let rc = r.response.rect;
     ui.painter().rect_filled(
-        egui::Rect::from_min_size(egui::pos2(rc.left() + 7.0, rc.top() + 14.0), vec2(3.0, 18.0)),
+        egui::Rect::from_min_size(
+            egui::pos2(rc.left() + 7.0, rc.top() + 14.0),
+            vec2(3.0, 18.0),
+        ),
         2.0,
         pal().accent,
     );
@@ -2402,7 +3117,13 @@ fn vad_bar(ui: &mut egui::Ui, v: f32, thr: f32, width: f32) {
     fill.set_width(rect.width() * v.clamp(0.0, 1.0));
     p.rect_filled(fill, 4.0, if v >= thr { GREEN } else { pal().dim });
     let x = rect.left() + rect.width() * thr.clamp(0.0, 1.0);
-    p.line_segment([egui::pos2(x, rect.top() - 2.0), egui::pos2(x, rect.bottom() + 2.0)], Stroke::new(2.0_f32, YELLOW));
+    p.line_segment(
+        [
+            egui::pos2(x, rect.top() - 2.0),
+            egui::pos2(x, rect.bottom() + 2.0),
+        ],
+        Stroke::new(2.0_f32, YELLOW),
+    );
 }
 
 fn meter(ui: &mut egui::Ui, level: f32, width: f32) {
@@ -2412,18 +3133,38 @@ fn meter(ui: &mut egui::Ui, level: f32, width: f32) {
     let l = level.clamp(0.0, 1.0).sqrt();
     let mut fill = rect;
     fill.set_width(rect.width() * l);
-    let col = if l > 0.9 { RED } else if l > 0.7 { YELLOW } else { GREEN };
+    let col = if l > 0.9 {
+        RED
+    } else if l > 0.7 {
+        YELLOW
+    } else {
+        GREEN
+    };
     p.rect_filled(fill, 4.0, col);
 }
 
-const NOTE_NAMES: [&str; 12] = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
+const NOTE_NAMES: [&str; 12] = [
+    "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B",
+];
 const SCALE_NAMES: [&str; 3] = ["Хроматическая", "Мажор", "Минор"];
 
 /// Строка с ползунком: подпись, значение, единицы.
-fn slider_row(ui: &mut egui::Ui, label: &str, v: &mut f32, range: std::ops::RangeInclusive<f32>, suffix: &str, step: f64) {
+fn slider_row(
+    ui: &mut egui::Ui,
+    label: &str,
+    v: &mut f32,
+    range: std::ops::RangeInclusive<f32>,
+    suffix: &str,
+    step: f64,
+) {
     ui.horizontal(|ui| {
         ui.label(label);
-        ui.add(egui::Slider::new(v, range).suffix(suffix).step_by(step).max_decimals(1));
+        ui.add(
+            egui::Slider::new(v, range)
+                .suffix(suffix)
+                .step_by(step)
+                .max_decimals(1),
+        );
     });
 }
 
@@ -2434,7 +3175,13 @@ fn pct_row(ui: &mut egui::Ui, label: &str, v: &mut f32, range: std::ops::RangeIn
         ui.add(
             egui::Slider::new(v, range)
                 .custom_formatter(|x, _| format!("{:.0}%", x * 100.0))
-                .custom_parser(|s| s.trim().trim_end_matches('%').parse::<f64>().ok().map(|x| x / 100.0)),
+                .custom_parser(|s| {
+                    s.trim()
+                        .trim_end_matches('%')
+                        .parse::<f64>()
+                        .ok()
+                        .map(|x| x / 100.0)
+                }),
         );
     });
 }
@@ -2445,7 +3192,8 @@ fn dot(ui: &mut egui::Ui, color: Color32, filled: bool) {
     if filled {
         ui.painter().circle_filled(r.center(), 4.0, color);
     } else {
-        ui.painter().circle_stroke(r.center(), 3.5, Stroke::new(1.3_f32, color));
+        ui.painter()
+            .circle_stroke(r.center(), 3.5, Stroke::new(1.3_f32, color));
     }
 }
 
@@ -2455,13 +3203,22 @@ fn sliders(ui: &mut egui::Ui, volume: &mut f32, delay: &mut f32) {
         ui.add(
             egui::Slider::new(volume, 0.0..=5.0)
                 .custom_formatter(|v, _| format!("{:.0}%", v * 100.0))
-                .custom_parser(|s| s.trim().trim_end_matches('%').parse::<f64>().ok().map(|x| x / 100.0)),
+                .custom_parser(|s| {
+                    s.trim()
+                        .trim_end_matches('%')
+                        .parse::<f64>()
+                        .ok()
+                        .map(|x| x / 100.0)
+                }),
         );
         ui.label("Задержка");
-        ui.add(egui::Slider::new(delay, 0.0..=300.0).suffix(" мс").step_by(1.0));
+        ui.add(
+            egui::Slider::new(delay, 0.0..=300.0)
+                .suffix(" мс")
+                .step_by(1.0),
+        );
     });
 }
-
 
 // Иконки рисуются вручную: в шрифте egui нет стрелок и крестика (получались квадраты).
 #[derive(Clone, Copy)]
@@ -2473,11 +3230,19 @@ enum Ic {
 
 fn icon_btn(ui: &mut egui::Ui, ic: Ic) -> bool {
     let (rect, resp) = ui.allocate_exact_size(vec2(28.0, 22.0), Sense::click());
-    let bg = if resp.hovered() { Color32::from_rgb(56, 56, 76) } else { Color32::from_rgb(40, 40, 54) };
+    let bg = if resp.hovered() {
+        Color32::from_rgb(56, 56, 76)
+    } else {
+        Color32::from_rgb(40, 40, 54)
+    };
     let p = ui.painter();
     p.rect_filled(rect, 6.0, bg);
     let c = rect.center();
-    let col = if matches!(ic, Ic::Close) && resp.hovered() { RED } else { Color32::from_rgb(210, 210, 225) };
+    let col = if matches!(ic, Ic::Close) && resp.hovered() {
+        RED
+    } else {
+        Color32::from_rgb(210, 210, 225)
+    };
     let st = Stroke::new(1.6_f32, col);
     match ic {
         Ic::Up => {
@@ -2503,7 +3268,8 @@ fn status_dot(ui: &mut egui::Ui, color: Color32, text: &str, filled: bool) {
         if filled {
             ui.painter().circle_filled(r.center(), 4.0, color);
         } else {
-            ui.painter().circle_stroke(r.center(), 3.5, Stroke::new(1.3_f32, color));
+            ui.painter()
+                .circle_stroke(r.center(), 3.5, Stroke::new(1.3_f32, color));
         }
         ui.label(RichText::new(text).color(color));
     });
@@ -2517,7 +3283,11 @@ fn add_app(cfg: &mut Config, label: &str, exe: &str) {
     if cfg.apps.iter().any(|a| a.exe.eq_ignore_ascii_case(&exe)) {
         return;
     }
-    cfg.apps.push(AppCfg { label: label.trim().to_string(), exe, ..Default::default() });
+    cfg.apps.push(AppCfg {
+        label: label.trim().to_string(),
+        exe,
+        ..Default::default()
+    });
 }
 
 fn apply_style(ctx: &egui::Context) {
@@ -2534,7 +3304,12 @@ fn apply_style(ctx: &egui::Context) {
     v.widgets.hovered.weak_bg_fill = hover;
     v.widgets.active.bg_fill = pal().accent;
     v.widgets.active.weak_bg_fill = pal().accent;
-    for w in [&mut v.widgets.noninteractive, &mut v.widgets.inactive, &mut v.widgets.hovered, &mut v.widgets.active] {
+    for w in [
+        &mut v.widgets.noninteractive,
+        &mut v.widgets.inactive,
+        &mut v.widgets.hovered,
+        &mut v.widgets.active,
+    ] {
         w.rounding = Rounding::same(8.0);
     }
     ctx.set_visuals(v);
@@ -2595,7 +3370,12 @@ extern "system" {
     fn K32EmptyWorkingSet(process: isize) -> i32;
     fn K32GetProcessMemoryInfo(process: isize, counters: *mut ProcMemCounters, cb: u32) -> i32;
     fn CreateMutexW(attrs: *const std::ffi::c_void, initial_owner: i32, name: *const u16) -> isize;
-    fn CreateEventW(attrs: *const std::ffi::c_void, manual_reset: i32, initial_state: i32, name: *const u16) -> isize;
+    fn CreateEventW(
+        attrs: *const std::ffi::c_void,
+        manual_reset: i32,
+        initial_state: i32,
+        name: *const u16,
+    ) -> isize;
     fn SetEvent(handle: isize) -> i32;
     fn WaitForSingleObject(handle: isize, millis: u32) -> u32;
     fn GetLastError() -> u32;
@@ -2608,10 +3388,8 @@ extern "system" {
     fn EnumWindows(callback: extern "system" fn(isize, isize) -> i32, lparam: isize) -> i32;
     fn GetWindowThreadProcessId(hwnd: isize, pid: *mut u32) -> u32;
     fn GetWindowTextW(hwnd: isize, buf: *mut u16, max_count: i32) -> i32;
-    fn ShowWindow(hwnd: isize, cmd: i32) -> i32;
+    fn ShowWindowAsync(hwnd: isize, cmd: i32) -> i32;
     fn IsIconic(hwnd: isize) -> i32;
-    fn BringWindowToTop(hwnd: isize) -> i32;
-    fn SetForegroundWindow(hwnd: isize) -> i32;
     fn PostMessageW(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> i32;
 }
 
@@ -2649,12 +3427,9 @@ fn native_show_window() {
         return;
     }
     unsafe {
-        ShowWindow(h, 5); // SW_SHOW
-        if IsIconic(h) != 0 {
-            ShowWindow(h, 9); // SW_RESTORE
-        }
-        BringWindowToTop(h);
-        SetForegroundWindow(h);
+        // Сигнал может прийти не из GUI-потока. Не блокируем его на оконной процедуре.
+        let cmd = if IsIconic(h) != 0 { 9 } else { 5 }; // SW_RESTORE / SW_SHOW
+        ShowWindowAsync(h, cmd);
     }
 }
 
@@ -2674,10 +3449,19 @@ fn acquire_single_instance(quiet: bool, wait: bool) -> bool {
     let attempts = if wait { 60 } else { 1 };
     for n in 0..attempts {
         unsafe {
-            let m = CreateMutexW(std::ptr::null(), 0, wide("Local\\VoiceMixer.SingleInstance").as_ptr());
+            let m = CreateMutexW(
+                std::ptr::null(),
+                0,
+                wide("Local\\VoiceMixer.SingleInstance").as_ptr(),
+            );
             let already = m != 0 && GetLastError() == 183; // ERROR_ALREADY_EXISTS
             if !already {
-                let ev = CreateEventW(std::ptr::null(), 0, 0, wide("Local\\VoiceMixer.ShowWindow").as_ptr());
+                let ev = CreateEventW(
+                    std::ptr::null(),
+                    0,
+                    0,
+                    wide("Local\\VoiceMixer.ShowWindow").as_ptr(),
+                );
                 // дескрипторы живут до конца процесса: пока он работает, вторая копия не запустится
                 INSTANCE_MUTEX.store(m, Ordering::Relaxed);
                 SHOW_EVENT.store(ev, Ordering::Relaxed);
@@ -2687,7 +3471,12 @@ fn acquire_single_instance(quiet: bool, wait: bool) -> bool {
                 CloseHandle(m); // иначе объект не исчезнет, даже когда прежняя копия закроется
             }
             if !wait && !quiet {
-                let ev = CreateEventW(std::ptr::null(), 0, 0, wide("Local\\VoiceMixer.ShowWindow").as_ptr());
+                let ev = CreateEventW(
+                    std::ptr::null(),
+                    0,
+                    0,
+                    wide("Local\\VoiceMixer.ShowWindow").as_ptr(),
+                );
                 if ev != 0 {
                     SetEvent(ev);
                     CloseHandle(ev);
@@ -2751,10 +3540,14 @@ fn proc_mem_mb() -> (usize, usize) {
 
 fn show_window(ctx: &egui::Context) {
     VISIBLE.store(true, Ordering::Relaxed);
+    // Сначала возвращаем окно средствами Win32, затем просим egui перерисовать
+    // viewport. Это устраняет чёрный кадр при первом показе после автозапуска.
     native_show_window();
     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
     ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+    ctx.request_repaint_after(Duration::from_millis(16));
+    ctx.request_repaint_after(Duration::from_millis(120));
     ctx.request_repaint();
 }
 
@@ -2776,7 +3569,12 @@ fn make_tray(ctx: &egui::Context) -> Option<TrayIcon> {
     }));
     let c2 = ctx.clone();
     TrayIconEvent::set_event_handler(Some(move |e: TrayIconEvent| {
-        if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = e {
+        if let TrayIconEvent::Click {
+            button: MouseButton::Left,
+            button_state: MouseButtonState::Up,
+            ..
+        } = e
+        {
             show_window(&c2);
         }
     }));
@@ -2808,8 +3606,14 @@ fn icon_rgba(n: usize) -> Vec<u8> {
                     let fy = (y as f32 + (sy as f32 + 0.5) / 3.0) * k;
                     let (dx, dy) = (fx - 16.0, fy - 16.0);
                     if (dx * dx + dy * dy).sqrt() < 14.5 {
-                        let in_bar = bars.iter().any(|(a, c, h)| fx >= *a && fx < *c && dy.abs() < *h);
-                        let col = if in_bar { [255.0, 255.0, 255.0] } else { [124.0, 92.0, 255.0] };
+                        let in_bar = bars
+                            .iter()
+                            .any(|(a, c, h)| fx >= *a && fx < *c && dy.abs() < *h);
+                        let col = if in_bar {
+                            [255.0, 255.0, 255.0]
+                        } else {
+                            [124.0, 92.0, 255.0]
+                        };
                         r += col[0];
                         g += col[1];
                         b += col[2];
@@ -2818,7 +3622,12 @@ fn icon_rgba(n: usize) -> Vec<u8> {
                 }
             }
             if cov > 0.0 {
-                out.extend_from_slice(&[(r / cov) as u8, (g / cov) as u8, (b / cov) as u8, (cov / 9.0 * 255.0) as u8]);
+                out.extend_from_slice(&[
+                    (r / cov) as u8,
+                    (g / cov) as u8,
+                    (b / cov) as u8,
+                    (cov / 9.0 * 255.0) as u8,
+                ]);
             } else {
                 out.extend_from_slice(&[0, 0, 0, 0]);
             }

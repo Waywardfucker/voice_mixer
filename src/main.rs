@@ -2643,20 +2643,19 @@ impl App {
                     .small()
                     .color(pal().dim),
             );
-                    ui.horizontal(|ui| {
-                        ui.label("Громкость новых звуков");
-                        ui.add(
-                            egui::Slider::new(&mut self.cfg.pad_default_volume, 0.0..=3.0)
-                                .custom_formatter(|v, _| format!("{:.0}%", v * 100.0))
-                                .custom_parser(|s| {
-                                    s.trim()
-                                        .trim_end_matches('%')
-                                        .parse::<f64>()
-                                        .ok()
-                                        .map(|x| x / 100.0)
-                                }),
-                        );
-                    });
+                    fitted_slider(
+                        ui,
+                        "Громкость новых звуков",
+                        egui::Slider::new(&mut self.cfg.pad_default_volume, 0.0..=3.0)
+                            .custom_formatter(|v, _| format!("{:.0}%", v * 100.0))
+                            .custom_parser(|s| {
+                                s.trim()
+                                    .trim_end_matches('%')
+                                    .parse::<f64>()
+                                    .ok()
+                                    .map(|x| x / 100.0)
+                            }),
+                    );
                 });
             } else {
                 card(ui, "Тема оформления", |ui| {

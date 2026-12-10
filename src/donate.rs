@@ -177,17 +177,12 @@ impl Data {
                         } else {
                             ("Активной цели нет", 0.0, 0.0, "RUB", 0.0)
                         };
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             ui.label(RichText::new(title).size(24.0).strong());
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    ui.label(
-                                        RichText::new(format!("{cur:.0} / {target:.0} {currency}"))
-                                            .size(16.0)
-                                            .color(dim),
-                                    );
-                                },
+                            ui.label(
+                                RichText::new(format!("{cur:.0} / {target:.0} {currency}"))
+                                    .size(16.0)
+                                    .color(dim),
                             );
                         });
                         ui.add_space(10.0);
@@ -224,7 +219,7 @@ impl Data {
                             });
                         }
                         for (i, d) in v.top.iter().take(10).enumerate() {
-                            ui.horizontal(|ui| {
+                            ui.horizontal_wrapped(|ui| {
                                 ui.label(
                                     RichText::new(format!("#{}", i + 1))
                                         .size(17.0)
@@ -232,15 +227,10 @@ impl Data {
                                         .color(Color32::from_rgb(230, 190, 60)),
                                 );
                                 ui.label(RichText::new(&d.name).size(17.0));
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        ui.label(
-                                            RichText::new(format!("{:.0} RUB", d.amount))
-                                                .size(17.0)
-                                                .strong(),
-                                        );
-                                    },
+                                ui.label(
+                                    RichText::new(format!("{:.0} RUB", d.amount))
+                                        .size(17.0)
+                                        .strong(),
                                 );
                             });
                             ui.separator();
@@ -263,7 +253,7 @@ fn format_updated(value: &str) -> String {
     let time = value.split('T').nth(1).unwrap_or(value);
     let time = time.split('.').next().unwrap_or(time).trim_end_matches('Z');
     if time.len() >= 8 {
-        time[..8].to_string()
+        time.chars().take(8).collect()
     } else {
         "только что".into()
     }
@@ -321,6 +311,21 @@ pub fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
 
 /// Скруглённый прямоугольник с горизонтальным градиентом.
 pub fn gradient_rounded(painter: &Painter, rect: Rect, radius: f32, left: Color32, right: Color32) {
+    painter.add(gradient_mesh(rect, radius, left, right));
+}
+
+pub fn gradient_at(
+    painter: &Painter,
+    index: egui::layers::ShapeIdx,
+    rect: Rect,
+    radius: f32,
+    left: Color32,
+    right: Color32,
+) {
+    painter.set(index, gradient_mesh(rect, radius, left, right));
+}
+
+fn gradient_mesh(rect: Rect, radius: f32, left: Color32, right: Color32) -> Mesh {
     const N: usize = 8;
     let r = radius.min(rect.height() / 2.0).min(rect.width() / 2.0);
     let corners = [
@@ -346,7 +351,7 @@ pub fn gradient_rounded(painter: &Painter, rect: Rect, radius: f32, left: Color3
     for i in 0..n {
         mesh.add_triangle(0, 1 + i, 1 + (i + 1) % n);
     }
-    painter.add(Shape::mesh(mesh));
+    mesh
 }
 
 /// Сердечко (в шрифте egui нет подходящего символа, поэтому рисуем вручную). `size` — половина ширины.
@@ -372,4 +377,94 @@ pub fn heart(painter: &Painter, center: Pos2, size: f32, color: Color32) {
         mesh.add_triangle(0, 1 + i, 1 + (i + 1) % n);
     }
     painter.add(Shape::mesh(mesh));
+}
+
+pub struct SupportAnimation {
+    origin: Pos2,
+    started: f64,
+}
+
+impl SupportAnimation {
+    const FLIGHT: f32 = 0.42;
+    const BURST: f32 = 0.68;
+
+    pub fn new(origin: Pos2, started: f64) -> Self {
+        Self { origin, started }
+    }
+
+    fn elapsed(&self, now: f64) -> f32 {
+        (now - self.started).max(0.0) as f32
+    }
+
+    fn ease(t: f32) -> f32 {
+        1.0 - (1.0 - t.clamp(0.0, 1.0)).powi(3)
+    }
+
+    fn heart_position(&self, now: f64, center: Pos2) -> Pos2 {
+        let t = Self::ease(self.elapsed(now) / Self::FLIGHT);
+        self.origin.lerp(center, t) - egui::vec2(0.0, 72.0 * t * (1.0 - t))
+    }
+
+    pub fn reveal(&self, now: f64) -> f32 {
+        Self::ease((self.elapsed(now) - Self::FLIGHT) / 0.44)
+    }
+
+    pub fn active(&self, now: f64) -> bool {
+        self.elapsed(now) < Self::FLIGHT + Self::BURST
+    }
+
+    pub fn paint(&self, ctx: &egui::Context, now: f64) {
+        let painter = ctx.layer_painter(egui::LayerId::new(
+            egui::Order::Foreground,
+            egui::Id::new("support_burst"),
+        ));
+        let center = ctx.screen_rect().center();
+        let elapsed = self.elapsed(now);
+        if elapsed < Self::FLIGHT {
+            heart(
+                &painter,
+                self.heart_position(now, center),
+                7.0 + 22.0 * Self::ease(elapsed / Self::FLIGHT),
+                Color32::from_rgb(255, 153, 203),
+            );
+        } else {
+            let t = ((elapsed - Self::FLIGHT) / Self::BURST).clamp(0.0, 1.0);
+            for i in 0..32 {
+                let dir = egui::Vec2::angled(i as f32 * 2.399_963);
+                let radius = 45.0 + ((i * 47) % 113) as f32;
+                let pos = center + dir * radius * Self::ease(t) + egui::vec2(0.0, 36.0 * t * t);
+                let color = mix(
+                    Color32::from_rgb(255, 101, 170),
+                    Color32::from_rgb(159, 120, 255),
+                    (i % 7) as f32 / 6.0,
+                )
+                .gamma_multiply((1.0 - t).powi(2));
+                if i % 4 == 0 {
+                    heart(&painter, pos, 4.0 + (i % 3) as f32, color);
+                } else {
+                    painter.line_segment(
+                        [pos - dir * (3.0 + 6.0 * (1.0 - t)), pos],
+                        egui::Stroke::new(2.0_f32, color),
+                    );
+                }
+            }
+        }
+        ctx.request_repaint();
+    }
+}
+
+#[cfg(test)]
+mod animation_tests {
+    use super::*;
+    #[test]
+    fn donate_animation_lands_before_revealing_content_and_expires() {
+        let end = Pos2::new(400.0, 300.0);
+        let fx = SupportAnimation::new(Pos2::ZERO, 10.0);
+        assert_eq!(fx.heart_position(10.0, end), Pos2::ZERO);
+        assert_eq!(fx.heart_position(11.0, end), end);
+        assert_eq!(fx.reveal(10.2), 0.0);
+        assert!(fx.reveal(10.5) > 0.0);
+        assert!(fx.active(10.5));
+        assert!(!fx.active(11.5));
+    }
 }

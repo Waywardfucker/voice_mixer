@@ -213,14 +213,6 @@ enum Tab {
     Donate,
 }
 
-/// Раздел внутри вкладки «Поддержать».
-#[derive(Clone, Copy, PartialEq)]
-enum DonateView {
-    Support,
-    Widgets,
-    Social,
-}
-
 /// Что сейчас назначается: ждём нажатие сочетания клавиш.
 #[derive(Clone, Copy, PartialEq)]
 enum Target {
@@ -581,7 +573,7 @@ struct App {
     preloaded_rate: u32,
     save_at: Option<Instant>,
     mic_sel: usize,
-    donate_view: DonateView,
+    support_animation: Option<donate::SupportAnimation>,
     tex_loaded: bool,
     tex_donate_qr: Option<egui::TextureHandle>,
     tex_platforms: Vec<Option<egui::TextureHandle>>,
@@ -611,33 +603,41 @@ impl App {
     }
 
     fn new(ctx: &egui::Context, cfg: Config, tx: Sender<Config>, shared: Arc<Shared>) -> Self {
+        let mut app = Self::new_ui(cfg, tx, shared);
+        let _ = SHARED_CFG.set(app.shared_cfg.clone());
+        let rt = Arc::new(HotRt {
+            cfg: app.shared_cfg.clone(),
+            tx: Mutex::new(app.tx.clone()),
+            shared: app.shared.clone(),
+            dirty: app.dirty.clone(),
+        });
+        start_hotkey_thread(ctx.clone(), app.hk_map.clone(), rt);
+        start_show_listener(ctx.clone());
+        start_update_thread(ctx.clone(), app.upd.clone(), app.shared_cfg.clone());
+        app.autostart = autostart_enabled();
+        app.tray = make_tray(ctx);
+        app.hk = GlobalHotKeyManager::new().ok();
+        app.profiles = Config::list_profiles();
+        app.sync_hotkeys(false);
+        app.hk_sig = signature(&app.cfg);
+        app
+    }
+
+    fn new_ui(cfg: Config, tx: Sender<Config>, shared: Arc<Shared>) -> Self {
         let cfg_prev = cfg.clone();
         let shared_cfg = Arc::new(Mutex::new(cfg.clone()));
-        let _ = SHARED_CFG.set(shared_cfg.clone());
-        let dirty = Arc::new(AtomicBool::new(false));
-        let hk_map: Arc<Mutex<HashMap<u32, Act>>> = Arc::new(Mutex::new(HashMap::new()));
-        let rt = Arc::new(HotRt {
-            cfg: shared_cfg.clone(),
-            tx: Mutex::new(tx.clone()),
-            shared: shared.clone(),
-            dirty: dirty.clone(),
-        });
-        start_hotkey_thread(ctx.clone(), hk_map.clone(), rt);
-        start_show_listener(ctx.clone());
-        let upd = update::Updater::new();
-        start_update_thread(ctx.clone(), upd.clone(), shared_cfg.clone());
-        let mut app = Self {
+        Self {
             cfg,
             tx,
             shared,
             new_app: String::new(),
-            autostart: autostart_enabled(),
-            tray: make_tray(ctx),
+            autostart: false,
+            tray: None,
             tab: Tab::Mixer,
             shared_cfg,
-            dirty,
-            hk: GlobalHotKeyManager::new().ok(),
-            hk_map,
+            dirty: Arc::new(AtomicBool::new(false)),
+            hk: None,
+            hk_map: Arc::new(Mutex::new(HashMap::new())),
             hk_regs: Vec::new(),
             hk_sig: String::from("~init"),
             hk_dirty: false,
@@ -653,11 +653,11 @@ impl App {
             preloaded_rate: 0,
             save_at: None,
             mic_sel: 0,
-            donate_view: DonateView::Support,
+            support_animation: None,
             tex_loaded: false,
             tex_donate_qr: None,
             tex_platforms: Vec::new(),
-            upd,
+            upd: update::Updater::new(),
             upd_dismissed: String::new(),
             upd_msg: String::new(),
             pad_playing: HashMap::new(),
@@ -668,12 +668,9 @@ impl App {
             pad_filter_sig: String::new(),
             pad_remove: None,
             profile_name: String::new(),
-            profiles: Config::list_profiles(),
+            profiles: Vec::new(),
             io_msg: String::new(),
-        };
-        app.sync_hotkeys(false);
-        app.hk_sig = signature(&app.cfg);
-        app
+        }
     }
 
     /// Перерегистрировать глобальные горячие клавиши по текущему конфигу.
@@ -886,13 +883,19 @@ impl App {
                     self.tab = t;
                 }
             }
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if donate_button(ui, self.tab == Tab::Donate).clicked() {
-                    self.tab = Tab::Donate;
-                }
-            });
+            let response = donate_button(ui, self.tab == Tab::Donate);
+            if response.clicked() {
+                self.support_animation = Some(donate::SupportAnimation::new(
+                    response.rect.left_center() + vec2(19.0, 0.0),
+                    ui.input(|i| i.time),
+                ));
+                self.tab = Tab::Donate;
+            }
         });
         ui.add_space(10.0);
+        if self.tab != Tab::Donate {
+            self.support_animation = None;
+        }
         match self.tab {
             Tab::Mixer => self.ui_mixer(ui),
             Tab::Mic => self.ui_mic(ui),
@@ -1550,11 +1553,16 @@ impl App {
                     &format!("Доступна версия {}", rel.version),
                     |ui| {
                         ui.horizontal_wrapped(|ui| {
-                            ui.label(format!("Сейчас установлена {}.", update::CURRENT));
+                            ui.label(format!(
+                                "{} → {} · {:.1} МБ",
+                                update::CURRENT,
+                                rel.version,
+                                rel.size as f64 / 1_000_000.0
+                            ));
                             if ui.button("Обновить").clicked() {
                                 self.upd.install(ctx.clone(), rel.clone());
                             }
-                            if ui.button("Что нового").clicked() {
+                            if ui.button("Релиз на GitHub").clicked() {
                                 ctx.open_url(egui::OpenUrl::new_tab(rel.page.clone()));
                             }
                             if ui.button("Позже").clicked() {
@@ -1569,12 +1577,19 @@ impl App {
                     },
                 );
             }
-            update::State::Downloading { version, percent } => {
+            update::State::Downloading { version, progress } => {
                 card(
                     ui,
                     &format!("Загрузка версии {version}"),
                     |ui| {
-                        ui.add(egui::ProgressBar::new(percent / 100.0).show_percentage());
+                        ui.add(
+                            egui::ProgressBar::new(progress.percent() / 100.0).show_percentage(),
+                        );
+                        ui.label(format!(
+                            "{:.1} / {:.1} МБ",
+                            progress.downloaded as f64 / 1_000_000.0,
+                            progress.total as f64 / 1_000_000.0
+                        ));
                     },
                 );
             }
@@ -1990,160 +2005,91 @@ impl App {
         }
         let open = |url: &str| ctx.open_url(egui::OpenUrl::new_tab(url));
 
-        // ── баннер ──
-        let t = ui.input(|i| i.time) as f32;
-        let pulse = 0.5 + 0.5 * (t * 1.6).sin();
-        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 128.0), Sense::hover());
-        donate::gradient_rounded(
-            ui.painter(),
-            rect,
-            16.0,
-            Color32::from_rgb(255, 77, 141),
-            Color32::from_rgb(124, 92, 255),
-        );
-        ui.painter().rect_stroke(
-            rect,
-            16.0,
-            Stroke::new(1.5_f32, Color32::from_white_alpha(70)),
-        );
-        donate::heart(
-            ui.painter(),
-            rect.right_top() + vec2(-62.0, 64.0),
-            26.0 + 3.0 * pulse,
-            Color32::from_white_alpha(235),
-        );
-        let text_rect = egui::Rect::from_min_max(
-            rect.min + vec2(22.0, 16.0),
-            egui::pos2(rect.max.x - 112.0, rect.max.y - 10.0),
-        );
-        ui.allocate_new_ui(egui::UiBuilder::new().max_rect(text_rect), |ui| {
-            ui.label(RichText::new("Поддержать проект").size(26.0).strong().color(Color32::WHITE));
-            ui.add_space(4.0);
-            ui.label(
-                RichText::new("Voice Mixer бесплатный и с открытым исходным кодом. Если он вам полезен, поддержите разработку: донаты идут на развитие программы.")
-                    .size(14.0)
-                    .color(Color32::from_white_alpha(230)),
-            );
-        });
-        ui.add_space(12.0);
-
-        // ── разделы ──
-        ui.horizontal(|ui| {
-            for (v, label) in [
-                (DonateView::Support, "Поддержать"),
-                (DonateView::Widgets, "Цель и топ донатеров"),
-                (DonateView::Social, "Мы в сети"),
-            ] {
-                let sel = self.donate_view == v;
-                let btn = egui::Button::new(RichText::new(label).strong().color(if sel {
-                    Color32::WHITE
-                } else {
-                    pal().dim
-                }))
-                .fill(if sel {
-                    Color32::from_rgb(236, 72, 130)
-                } else {
-                    pal().card
-                })
-                .rounding(8.0)
-                .min_size(vec2(120.0, 28.0));
-                if ui.add(btn).clicked() {
-                    self.donate_view = v;
-                }
+        let now = ui.input(|i| i.time);
+        let reveal = match &self.support_animation {
+            Some(animation) if animation.active(now) => {
+                animation.paint(&ctx, now);
+                animation.reveal(now)
             }
-        });
-        ui.add_space(8.0);
-
-        match self.donate_view {
-            DonateView::Support => {
-                // ── QR и кнопка ──
-                card(ui, "DonateX · страница доната", |ui| {
-                    ui.horizontal(|ui| {
-                if let Some(tex) = &self.tex_donate_qr {
-                    let r = ui
-                        .add(
-                            egui::Image::from_texture((tex.id(), tex.size_vec2()))
-                                .fit_to_exact_size(vec2(210.0, 210.0))
-                                .rounding(14.0)
-                                .sense(Sense::click()),
-                        )
-                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                        .on_hover_text(format!("Открыть {}", donate::DONATE_URL));
-                    if r.clicked() {
-                        open(donate::DONATE_URL);
-                    }
-                }
-                ui.vertical(|ui| {
-                    ui.label(RichText::new("Наведите камеру на QR или нажмите на него").strong());
-                    ui.label(
-                        RichText::new("Откроется страница доната на сайте DonateX. Платёж проходит у них: программа не обрабатывает и не хранит платёжные данные.")
-                            .small()
-                            .color(pal().dim),
-                    );
-                    ui.add_space(8.0);
-                    let btn = egui::Button::new(RichText::new("Поддержать на DonateX").size(16.0).strong().color(Color32::WHITE))
-                        .fill(Color32::from_rgb(236, 72, 130))
-                        .rounding(10.0)
-                        .min_size(vec2(220.0, 40.0));
-                    if ui.add(btn).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                        open(donate::DONATE_URL);
-                    }
-                    ui.add_space(4.0);
-                    ui.label(RichText::new(donate::DONATE_URL).small().color(pal().dim));
-                });
+            _ => {
+                self.support_animation = None;
+                1.0
+            }
+        };
+        if reveal == 0.0 {
+            return;
+        }
+        ui.scope(|ui| {
+            ui.set_opacity(reveal);
+            ui.add_space(16.0 * (1.0 - reveal));
+            egui::Frame::none().inner_margin(16.0).show(ui, |ui| {
+                let background = ui.painter().add(egui::Shape::Noop);
+                ui.set_width(ui.available_width());
+                ui.label(RichText::new("Поддержать Voice Mixer").size(24.0).strong().color(Color32::WHITE));
+                ui.label("Voice Mixer бесплатный и с открытым исходным кодом. Донаты помогают развивать программу.");
+                let rect = ui.min_rect().expand(16.0);
+                donate::gradient_at(ui.painter(), background, rect, 14.0,
+                    Color32::from_rgb(155, 38, 92), Color32::from_rgb(85, 57, 175));
             });
-                });
-            }
-            DonateView::Widgets => {
-                if ui.button("Обновить данные").clicked() {
-                    self.donate.refresh();
+            ui.add_space(10.0);
+            responsive_pair(ui, |ui, left| {
+                if left {
+                    card(ui, "DonateX", |ui| {
+                        if let Some(tex) = &self.tex_donate_qr {
+                            let size = ui.available_width().min(184.0);
+                            if ui.add(egui::Image::from_texture((tex.id(), tex.size_vec2()))
+                                .fit_to_exact_size(vec2(size, size)).sense(Sense::click()))
+                                .on_hover_text("Открыть DonateX").on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
+                            {
+                                open(donate::DONATE_URL);
+                            }
+                        }
+                        ui.label("Отсканируйте QR-код или откройте страницу доната. Voice Mixer не обрабатывает и не хранит платёжные данные.");
+                        if ui.add(egui::Button::new(RichText::new("Поддержать на DonateX").strong().color(Color32::WHITE))
+                            .fill(Color32::from_rgb(173, 47, 105)).min_size(vec2(0.0, 34.0))).clicked()
+                        {
+                            open(donate::DONATE_URL);
+                        }
+                    });
+                } else {
+                    self.donate.ui(ui);
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.button("Обновить данные").clicked() {
+                            self.donate.refresh();
+                        }
+                        ui.hyperlink_to("Цель на DonateX", donate::GOAL_WIDGET_URL);
+                        ui.hyperlink_to("Топ на DonateX", donate::TOP_WIDGET_URL);
+                    });
+                    ui.add_space(10.0);
                 }
-                ui.horizontal_wrapped(|ui| {
-                    if ui.button("Страница доната").clicked() {
-                        open(donate::DONATE_URL);
-                    }
-                    if ui.button("Официальные виджеты в браузере").clicked()
-                    {
-                        open(donate::GOAL_WIDGET_URL);
-                    }
-                });
-                ui.add_space(8.0);
-                self.donate.ui(ui);
-            }
-            DonateView::Social => {
-                // ── наши платформы ──
-                card(ui, "Мы в сети", |ui| {
-                    for (i, p) in donate::PLATFORMS.iter().enumerate() {
-                        ui.horizontal(|ui| {
+            });
+            egui::Frame::none()
+                .fill(Color32::from_rgb(38, 28, 56))
+                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(112, 75, 160)))
+                .rounding(14.0).inner_margin(16.0).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(RichText::new("Мы в сети").size(20.0).strong().color(Color32::from_rgb(245, 182, 224)));
+                    for (i, platform) in donate::PLATFORMS.iter().enumerate() {
+                        ui.horizontal_wrapped(|ui| {
                             if let Some(Some(tex)) = self.tex_platforms.get(i) {
-                                let sz = tex.size_vec2();
-                                let h = 170.0_f32;
-                                let r = ui
-                                    .add(
-                                        egui::Image::from_texture((tex.id(), sz))
-                                            .fit_to_exact_size(vec2(h * sz.x / sz.y, h))
-                                            .rounding(12.0)
-                                            .sense(Sense::click()),
-                                    )
-                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                    .on_hover_text(format!("Открыть {}", p.url));
-                                if r.clicked() {
-                                    open(p.url);
+                                let size = tex.size_vec2();
+                                let width = (116.0 * size.x / size.y).min(ui.available_width());
+                                if ui.add(egui::Image::from_texture((tex.id(), size))
+                                    .fit_to_exact_size(vec2(width, width * size.y / size.x)).sense(Sense::click()))
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
+                                {
+                                    open(platform.url);
                                 }
                             }
                             ui.vertical(|ui| {
-                                ui.label(RichText::new(p.name).size(18.0).strong());
-                                ui.label(RichText::new(p.handle).color(pal().accent_light));
-                                ui.add_space(6.0);
-                                if ui.button("Открыть профиль").clicked() {
-                                    open(p.url);
-                                }
+                                ui.label(RichText::new(format!("♫  {}", platform.name)).strong());
+                                ui.label(platform.handle);
+                                ui.hyperlink_to("Открыть профиль", platform.url);
                             });
                         });
                     }
                 });
-            }
-        }
+        });
     }
 
     /// Сохранить выбранный голос как новый пресет.
@@ -2883,8 +2829,13 @@ impl App {
                 update::State::Checking => "Проверка…".to_string(),
                 update::State::UpToDate => "У вас последняя версия".to_string(),
                 update::State::Available(r) => format!("Доступна версия {}", r.version),
-                update::State::Downloading { version, percent } => {
-                    format!("Загрузка {version}: {percent:.0}%")
+                update::State::Downloading { version, progress } => {
+                    format!(
+                        "Загрузка {version}: {:.0}% ({:.1}/{:.1} МБ)",
+                        progress.percent(),
+                        progress.downloaded as f64 / 1_000_000.0,
+                        progress.total as f64 / 1_000_000.0
+                    )
                 }
                 update::State::Ready(v) => format!("Версия {v} установлена, нужен перезапуск"),
                 update::State::Error(e) => format!("Ошибка: {e}"),
@@ -3047,7 +2998,7 @@ impl eframe::App for App {
             ctx.request_repaint_after(Duration::from_millis(16));
         }
         self.was_visible = visible;
-        if visible && self.tab == Tab::Donate && self.donate_view == DonateView::Widgets {
+        if visible && self.tab == Tab::Donate {
             self.donate.start_if_needed();
         }
         self.donate.poll(ctx);
@@ -3122,14 +3073,25 @@ impl eframe::App for App {
 }
 
 fn responsive_pair(ui: &mut egui::Ui, mut draw: impl FnMut(&mut egui::Ui, bool)) {
-    if ui.available_width() >= 960.0 {
-        ui.columns(2, |cols| {
-            draw(&mut cols[0], true);
-            draw(&mut cols[1], false);
+    const MIN_COLUMN: f32 = 420.0;
+    let width = ui.available_width();
+    let gap = ui.spacing().item_spacing.x;
+    let column = (width - gap) * 0.5;
+    if column >= MIN_COLUMN {
+        ui.columns(2, |columns| {
+            for (index, ui) in columns.iter_mut().enumerate() {
+                ui.set_width(column);
+                let mut clip = ui.clip_rect();
+                clip.set_left(clip.left().max(ui.max_rect().left()));
+                clip.set_right(clip.right().min(ui.max_rect().right()));
+                ui.set_clip_rect(clip);
+                ui.push_id(index == 0, |ui| draw(ui, index == 0));
+            }
         });
     } else {
-        ui.push_id("left", |ui| draw(ui, true));
-        ui.push_id("right", |ui| draw(ui, false));
+        for left in [true, false] {
+            ui.push_id(left, |ui| draw(ui, left));
+        }
     }
 }
 
@@ -3216,33 +3178,41 @@ fn slider_row(
     suffix: &str,
     step: f64,
 ) {
-    ui.horizontal(|ui| {
-        ui.label(label);
-        ui.add(
-            egui::Slider::new(v, range)
-                .suffix(suffix)
-                .step_by(step)
-                .max_decimals(1),
-        );
+    fitted_slider(
+        ui,
+        label,
+        egui::Slider::new(v, range)
+            .suffix(suffix)
+            .step_by(step)
+            .max_decimals(1),
+    );
+}
+
+fn fitted_slider(ui: &mut egui::Ui, label: &str, slider: egui::Slider<'_>) {
+    ui.label(label);
+    ui.scope(|ui| {
+        // Slider adds a separate editable value after the rail.
+        let width = ui.available_width();
+        ui.spacing_mut().slider_width = (width - 110.0).clamp(1.0, 320.0);
+        ui.add(slider);
     });
 }
 
 /// Строка с ползунком в процентах.
 fn pct_row(ui: &mut egui::Ui, label: &str, v: &mut f32, range: std::ops::RangeInclusive<f32>) {
-    ui.horizontal(|ui| {
-        ui.label(label);
-        ui.add(
-            egui::Slider::new(v, range)
-                .custom_formatter(|x, _| format!("{:.0}%", x * 100.0))
-                .custom_parser(|s| {
-                    s.trim()
-                        .trim_end_matches('%')
-                        .parse::<f64>()
-                        .ok()
-                        .map(|x| x / 100.0)
-                }),
-        );
-    });
+    fitted_slider(
+        ui,
+        label,
+        egui::Slider::new(v, range)
+            .custom_formatter(|x, _| format!("{:.0}%", x * 100.0))
+            .custom_parser(|s| {
+                s.trim()
+                    .trim_end_matches('%')
+                    .parse::<f64>()
+                    .ok()
+                    .map(|x| x / 100.0)
+            }),
+    );
 }
 
 /// Маленький цветной кружок статуса.
@@ -3257,26 +3227,8 @@ fn dot(ui: &mut egui::Ui, color: Color32, filled: bool) {
 }
 
 fn sliders(ui: &mut egui::Ui, volume: &mut f32, delay: &mut f32) {
-    ui.horizontal(|ui| {
-        ui.label("Громкость");
-        ui.add(
-            egui::Slider::new(volume, 0.0..=5.0)
-                .custom_formatter(|v, _| format!("{:.0}%", v * 100.0))
-                .custom_parser(|s| {
-                    s.trim()
-                        .trim_end_matches('%')
-                        .parse::<f64>()
-                        .ok()
-                        .map(|x| x / 100.0)
-                }),
-        );
-        ui.label("Задержка");
-        ui.add(
-            egui::Slider::new(delay, 0.0..=300.0)
-                .suffix(" мс")
-                .step_by(1.0),
-        );
-    });
+    pct_row(ui, "Громкость", volume, 0.0..=5.0);
+    slider_row(ui, "Задержка", delay, 0.0..=300.0, " мс", 1.0);
 }
 
 // Иконки рисуются вручную: в шрифте egui нет стрелок и крестика (получались квадраты).
@@ -3288,7 +3240,7 @@ enum Ic {
 }
 
 fn nav_icon(p: &egui::Painter, c: egui::Pos2, tab: Tab, color: Color32) {
-    let stroke = Stroke::new(1.6, color);
+    let stroke = Stroke::new(1.6_f32, color);
     let line = |a: (f32, f32), b: (f32, f32)| {
         p.line_segment([c + vec2(a.0, a.1), c + vec2(b.0, b.1)], stroke);
     };
@@ -3389,18 +3341,18 @@ fn mute_button(ui: &mut egui::Ui, muted: bool, mic: bool) -> bool {
         if !muted {
             p.line_segment(
                 [c + vec2(5.0, -4.0), c + vec2(7.0, 0.0)],
-                Stroke::new(1.5, color),
+                Stroke::new(1.5_f32, color),
             );
             p.line_segment(
                 [c + vec2(7.0, 0.0), c + vec2(5.0, 4.0)],
-                Stroke::new(1.5, color),
+                Stroke::new(1.5_f32, color),
             );
         }
     }
     if muted {
         p.line_segment(
             [c + vec2(-8.0, 8.0), c + vec2(8.0, -8.0)],
-            Stroke::new(2.0, color),
+            Stroke::new(2.0_f32, color),
         );
     }
     response.clicked()
@@ -3918,5 +3870,74 @@ mod startup_tests {
             r#""D:\other\voice-mixer.exe" --minimized"#,
             exe
         ));
+    }
+}
+
+#[cfg(test)]
+mod layout_tests {
+    use super::*;
+
+    #[test]
+    fn all_tabs_fit_at_three_window_widths() {
+        for width in [760.0, 1040.0, 1920.0] {
+            for tab in [
+                Tab::Mixer,
+                Tab::Mic,
+                Tab::Voices,
+                Tab::Pad,
+                Tab::Binds,
+                Tab::Settings,
+                Tab::Donate,
+            ] {
+                let ctx = egui::Context::default();
+                apply_style(&ctx);
+                let (tx, _) = std::sync::mpsc::channel();
+                let mut app = App::new_ui(Config::default(), tx, Shared::new());
+                app.tab = tab;
+                let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(width, 1080.0));
+                let _ = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default()
+                            .frame(egui::Frame::none().inner_margin(16.0))
+                            .show(ctx, |ui| {
+                                let right = ui.max_rect().right();
+                                app.ui(ui);
+                                assert!(
+                                    ui.min_rect().right() <= right + 1.0,
+                                    "tab {} at width {width}: content ends at {}, limit {right}",
+                                    tab as u8,
+                                    ui.min_rect().right()
+                                );
+                            });
+                    },
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn volume_and_delay_fit_inside_a_compact_card() {
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                vec2(350.0, 400.0),
+            )),
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let right = ui.max_rect().right();
+                sliders(ui, &mut 5.0, &mut 300.0);
+                assert!(
+                    ui.min_rect().right() <= right,
+                    "sliders extend beyond their container"
+                );
+            });
+        });
     }
 }

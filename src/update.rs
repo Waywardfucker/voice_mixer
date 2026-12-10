@@ -34,6 +34,22 @@ pub struct Release {
     pub sha256: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DownloadProgress {
+    pub downloaded: u64,
+    pub total: u64,
+}
+
+impl DownloadProgress {
+    pub fn percent(self) -> f32 {
+        if self.total == 0 {
+            0.0
+        } else {
+            (self.downloaded as f64 / self.total as f64 * 100.0).clamp(0.0, 100.0) as f32
+        }
+    }
+}
+
 #[derive(Clone)]
 pub enum State {
     Idle,
@@ -42,7 +58,7 @@ pub enum State {
     Available(Release),
     Downloading {
         version: String,
-        percent: f32,
+        progress: DownloadProgress,
     },
     /// Новая версия записана на диск, нужен перезапуск.
     Ready(String),
@@ -122,7 +138,13 @@ impl Updater {
         {
             return false;
         }
-        inner.state = downloading(rel, 0.0);
+        inner.state = downloading(
+            rel,
+            DownloadProgress {
+                downloaded: 0,
+                total: rel.size,
+            },
+        );
         true
     }
 
@@ -132,7 +154,7 @@ impl Updater {
             return;
         }
         let me = Arc::clone(self);
-        self.spawn(&ctx, move |ctx| me.run_check(ctx, false));
+        self.spawn(&ctx, move |ctx| me.run_check(ctx, false, true));
     }
 
     /// Установка релиза, который всё ещё находится в состоянии `Available`.
@@ -159,20 +181,38 @@ impl Updater {
     pub fn check_blocking(self: &Arc<Self>, ctx: &egui::Context, auto: bool) {
         if self.begin_check() {
             ctx.request_repaint();
-            self.run_check(ctx, auto);
+            self.run_check(ctx, auto, false);
         }
     }
 
-    fn run_check(&self, ctx: &egui::Context, auto: bool) {
+    fn run_check(&self, ctx: &egui::Context, auto: bool, manual: bool) {
         match fetch_latest() {
             Ok(Some(rel)) if auto => {
                 // Не публикуем промежуточное `Available`: операция всё ещё занята.
-                self.set(downloading(&rel, 0.0), ctx);
+                self.set(
+                    downloading(
+                        &rel,
+                        DownloadProgress {
+                            downloaded: 0,
+                            total: rel.size,
+                        },
+                    ),
+                    ctx,
+                );
                 self.run_install(ctx, rel);
             }
             Ok(Some(rel)) => self.set(State::Available(rel), ctx),
             Ok(None) => self.set(State::UpToDate, ctx),
-            Err(e) => self.set(State::Error(e), ctx),
+            Err(e) if manual => self.set(State::Error(e), ctx),
+            Err(e) => {
+                eprintln!("Voice Mixer: {e}");
+                // The release build runs without a console. Keep only the latest error.
+                let _ = fs::write(
+                    crate::config::Config::path().with_file_name("update-error.log"),
+                    &e,
+                );
+                self.set(State::Idle, ctx);
+            }
         }
     }
 
@@ -190,10 +230,10 @@ impl Updater {
     }
 }
 
-fn downloading(rel: &Release, percent: f32) -> State {
+fn downloading(rel: &Release, progress: DownloadProgress) -> State {
     State::Downloading {
         version: rel.version.clone(),
-        percent,
+        progress,
     }
 }
 
@@ -264,16 +304,25 @@ fn release_checksum(
     exe: &GhAsset,
     load_sidecar: impl FnOnce(&GhAsset) -> Result<Vec<u8>, String>,
 ) -> Result<String, String> {
-    if let Some(digest) = &exe.digest {
-        return digest
-            .strip_prefix("sha256:")
-            .filter(|s| valid_sha256(s))
-            .map(str::to_ascii_lowercase)
-            .ok_or_else(|| "GitHub вернул некорректную контрольную сумму SHA-256".into());
+    let digest = exe
+        .digest
+        .as_deref()
+        .map(|digest| {
+            digest
+                .strip_prefix("sha256:")
+                .filter(|s| valid_sha256(s))
+                .map(str::to_ascii_lowercase)
+                .ok_or("GitHub вернул некорректную контрольную сумму SHA-256")
+        })
+        .transpose()?;
+    if let Some(sidecar) = release_asset(rel, SUM_NAME)? {
+        let checksum = parse_sidecar(&load_sidecar(sidecar)?)?;
+        if digest.as_ref().is_some_and(|digest| digest != &checksum) {
+            return Err("Контрольные суммы GitHub и файла SHA-256 не совпадают".into());
+        }
+        return Ok(checksum);
     }
-    let sidecar = release_asset(rel, SUM_NAME)?
-        .ok_or("в релизе нет контрольной суммы SHA-256, установка отключена")?;
-    parse_sidecar(&load_sidecar(sidecar)?)
+    digest.ok_or_else(|| "в релизе нет контрольной суммы SHA-256, установка отключена".into())
 }
 
 fn select_release(
@@ -391,10 +440,20 @@ fn get_asset(agent: &ureq::Agent, url: &str, timeout: Duration) -> Result<ureq::
 
 fn request_error(e: ureq::Error) -> String {
     match e {
+        ureq::Error::Status(429, _) => "GitHub ограничил число запросов. Попробуйте позже".into(),
+        ureq::Error::Status(403, response)
+            if response.header("X-RateLimit-Remaining") == Some("0")
+                || response.header("Retry-After").is_some() =>
+        {
+            "Исчерпан лимит запросов GitHub. Попробуйте позже".into()
+        }
         ureq::Error::Status(status, _) => format!("GitHub вернул HTTP {status}"),
         // Не публикуем временную подписанную ссылку из сообщения транспорта.
         ureq::Error::Transport(t) => {
-            format!("сетевая ошибка при обращении к GitHub ({:?})", t.kind())
+            format!(
+                "Не удалось связаться с GitHub. Проверьте подключение к интернету ({:?})",
+                t.kind()
+            )
         }
     }
 }
@@ -423,27 +482,93 @@ fn copy_verified(
     mut writer: impl Write,
     size: u64,
     want_sha: &str,
-    mut progress: impl FnMut(f32),
+    mut progress: impl FnMut(DownloadProgress),
 ) -> Result<(), String> {
     if !(MIN_EXE_BYTES..=MAX_EXE_BYTES).contains(&size) || !valid_sha256(want_sha) {
         return Err("недопустимый размер или контрольная сумма обновления".into());
     }
     let mut reader = reader.take(size + 1);
-    let mut head = [0; 2];
+    let mut head = vec![0; 64];
     reader
         .read_exact(&mut head)
         .map_err(|e| format!("обрыв загрузки ({e})"))?;
-    if &head != b"MZ" {
+    if &head[..2] != b"MZ" {
         return Err("у скачанного файла нет сигнатуры MZ".into());
     }
+    let pe = u32::from_le_bytes(head[60..64].try_into().unwrap()) as usize;
+    let invalid = || "скачанный файл не является поддерживаемым Windows EXE (PE)".to_owned();
+    if !(64..=64 * 1024).contains(&pe) || pe as u64 + 26 > size {
+        return Err(invalid());
+    }
+    head.resize(pe + 26, 0);
+    reader
+        .read_exact(&mut head[64..])
+        .map_err(|e| format!("обрыв загрузки ({e})"))?;
+    let word = |offset: usize| u16::from_le_bytes([head[pe + offset], head[pe + offset + 1]]);
+    let sections = word(6);
+    let optional_size = word(20);
+    let characteristics = word(22);
+    let architecture_ok = match std::env::consts::ARCH {
+        "x86_64" => (word(4), word(24)) == (0x8664, 0x20b),
+        "x86" => (word(4), word(24)) == (0x14c, 0x10b),
+        "aarch64" => (word(4), word(24)) == (0xaa64, 0x20b),
+        _ => false,
+    };
+    if &head[pe..pe + 4] != b"PE\0\0"
+        || !architecture_ok
+        || !(1..=96).contains(&sections)
+        || optional_size < 96
+        || characteristics & 0x2002 != 0x0002
+        || pe as u64 + 24 + u64::from(optional_size) + 40 * u64::from(sections) > size
+    {
+        return Err(invalid());
+    }
+    let header_end = pe + 24 + usize::from(optional_size) + 40 * usize::from(sections);
+    let already_read = head.len();
+    head.resize(header_end, 0);
+    reader
+        .read_exact(&mut head[already_read..])
+        .map_err(|e| format!("обрыв загрузки ({e})"))?;
+    let dword = |offset: usize| u32::from_le_bytes(head[offset..offset + 4].try_into().unwrap());
+    let entry = dword(pe + 40);
+    let image_size = dword(pe + 80);
+    let header_size = dword(pe + 84);
+    let section_table = pe + 24 + usize::from(optional_size);
+    let mut entry_is_mapped = false;
+    for section in (section_table..header_end).step_by(40) {
+        let virtual_start = dword(section + 12);
+        let raw_size = dword(section + 16);
+        let raw_start = dword(section + 20);
+        if raw_size != 0
+            && (raw_start < header_size || u64::from(raw_start) + u64::from(raw_size) > size)
+        {
+            return Err(invalid());
+        }
+        entry_is_mapped |= dword(section + 36) & 0x2000_0000 != 0
+            && entry
+                .checked_sub(virtual_start)
+                .is_some_and(|offset| offset < raw_size);
+    }
+    if u64::from(header_size) < header_end as u64
+        || u64::from(header_size) > size
+        || entry == 0
+        || entry >= image_size
+        || !entry_is_mapped
+    {
+        return Err(invalid());
+    }
     let mut hasher = Sha256::new();
-    hasher.update(head);
+    hasher.update(&head);
     writer
         .write_all(&head)
         .map_err(|e| format!("ошибка записи обновления ({e})"))?;
     let mut buf = [0u8; 64 * 1024];
     let mut got = head.len() as u64;
-    let mut last_pct = 0.0;
+    progress(DownloadProgress {
+        downloaded: got,
+        total: size,
+    });
+    let mut last_pct = 0.0_f32;
     loop {
         let n = reader
             .read(&mut buf)
@@ -460,9 +585,12 @@ fn copy_verified(
             .write_all(&buf[..n])
             .map_err(|e| format!("ошибка записи обновления ({e})"))?;
         let pct = (got as f64 / size as f64 * 100.0).min(99.0) as f32;
-        if pct - last_pct >= 1.0 {
+        if got < size && pct - last_pct >= 1.0 {
             last_pct = pct;
-            progress(pct);
+            progress(DownloadProgress {
+                downloaded: got,
+                total: size,
+            });
         }
     }
     if got != size {
@@ -474,6 +602,10 @@ fn copy_verified(
     writer
         .flush()
         .map_err(|e| format!("ошибка записи обновления ({e})"))?;
+    progress(DownloadProgress {
+        downloaded: size,
+        total: size,
+    });
     Ok(())
 }
 
@@ -522,7 +654,10 @@ fn replace_exe(
     Ok(())
 }
 
-fn download_and_replace(rel: &Release, mut progress: impl FnMut(f32)) -> Result<(), InstallError> {
+fn download_and_replace(
+    rel: &Release,
+    mut progress: impl FnMut(DownloadProgress),
+) -> Result<(), InstallError> {
     let want_sha = rel
         .sha256
         .as_deref()
@@ -595,10 +730,7 @@ fn download_and_replace(rel: &Release, mut progress: impl FnMut(f32)) -> Result<
         replace_exe(&exe, &staged, &backup, |from, to| fs::rename(from, to))
     })();
     match result {
-        Ok(()) => {
-            progress(100.0);
-            Ok(())
-        }
+        Ok(()) => Ok(()),
         Err(mut e) => {
             if !e.recovery_required {
                 if let Err(cleanup) = remove_if_exists(&staged) {
@@ -728,6 +860,12 @@ mod tests {
             release_checksum(&rel, &rel.assets[0], |_| Err("timeout".into())).unwrap_err(),
             "timeout"
         );
+        rel.assets[0].digest = Some(format!("sha256:{HASH}"));
+        assert_eq!(
+            release_checksum(&rel, &rel.assets[0], |_| Ok(HASH.as_bytes().to_vec())).unwrap(),
+            HASH
+        );
+        assert!(release_checksum(&rel, &rel.assets[0], |_| Ok(vec![b'0'; 64])).is_err());
         rel.assets[0].digest = Some("sha256:broken".into());
         assert!(release_checksum(&rel, &rel.assets[0], |_| unreachable!()).is_err());
     }
@@ -804,10 +942,39 @@ mod tests {
     fn verifies_signature_sha_and_exact_length_before_accepting_download() {
         let mut data = vec![0; MIN_EXE_BYTES as usize + 8];
         data[..2].copy_from_slice(b"MZ");
+        data[60..64].copy_from_slice(&64u32.to_le_bytes());
+        data[64..68].copy_from_slice(b"PE\0\0");
+        let (machine, magic): (u16, u16) = match std::env::consts::ARCH {
+            "x86" => (0x14c, 0x10b),
+            "aarch64" => (0xaa64, 0x20b),
+            _ => (0x8664, 0x20b),
+        };
+        for (offset, value) in [(68, machine), (70, 1), (84, 240), (86, 2), (88, magic)] {
+            data[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
+        }
+        for (offset, value) in [
+            (104, 4096u32),
+            (144, 8192),
+            (148, 512),
+            (340, 4096),
+            (344, 512),
+            (348, 512),
+            (364, 0x6000_0020),
+        ] {
+            data[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        }
         let size = data.len() as u64;
         let sha = format!("{:x}", Sha256::digest(&data));
         let mut written = Vec::new();
-        copy_verified(&data[..], &mut written, size, &sha, |p| assert!(p < 100.0)).unwrap();
+        let mut progress = Vec::new();
+        copy_verified(&data[..], &mut written, size, &sha, |p| progress.push(p)).unwrap();
+        assert_eq!(progress.last().unwrap().downloaded, size);
+        assert!(progress
+            .iter()
+            .all(|p| p.total == size && p.downloaded <= size));
+        assert!(progress
+            .windows(2)
+            .all(|p| p[0].downloaded < p[1].downloaded));
         assert_eq!(written.as_slice(), data.as_slice());
         assert!(copy_verified(&data[..], io::sink(), size + 1, &sha, |_| {}).is_err());
         let mut written = Vec::new();
@@ -818,6 +985,14 @@ mod tests {
         data[0] = b'X';
         let wrong_signature_sha = format!("{:x}", Sha256::digest(&data));
         assert!(copy_verified(&data[..], io::sink(), size, &wrong_signature_sha, |_| {}).is_err());
+    }
+
+    #[test]
+    fn rejects_dos_stub_even_with_matching_hash() {
+        let mut data = vec![0; MIN_EXE_BYTES as usize];
+        data[..2].copy_from_slice(b"MZ");
+        let hash = format!("{:x}", Sha256::digest(&data));
+        assert!(copy_verified(&data[..], io::sink(), data.len() as u64, &hash, |_| {}).is_err());
     }
 
     #[test]

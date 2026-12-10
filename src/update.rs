@@ -117,7 +117,7 @@ impl Updater {
         ctx.request_repaint();
     }
 
-    fn begin_check(&self) -> bool {
+    fn begin_check(&self) -> Option<State> {
         let mut inner = self.inner.lock().unwrap();
         if inner.recovery_required
             || matches!(
@@ -125,10 +125,9 @@ impl Updater {
                 State::Checking | State::Downloading { .. } | State::Ready(_)
             )
         {
-            return false;
+            return None;
         }
-        inner.state = State::Checking;
-        true
+        Some(std::mem::replace(&mut inner.state, State::Checking))
     }
 
     fn begin_install(&self, rel: &Release) -> bool {
@@ -150,11 +149,11 @@ impl Updater {
 
     /// Проверка в отдельном потоке (кнопка «Проверить сейчас»).
     pub fn check(self: &Arc<Self>, ctx: egui::Context) {
-        if !self.begin_check() {
+        if self.begin_check().is_none() {
             return;
         }
         let me = Arc::clone(self);
-        self.spawn(&ctx, move |ctx| me.run_check(ctx, false, true));
+        self.spawn(&ctx, move |ctx| me.run_check(ctx, false, None));
     }
 
     /// Установка релиза, который всё ещё находится в состоянии `Available`.
@@ -179,13 +178,13 @@ impl Updater {
 
     /// Проверить и, если `auto`, сразу установить проверенный релиз.
     pub fn check_blocking(self: &Arc<Self>, ctx: &egui::Context, auto: bool) {
-        if self.begin_check() {
+        if let Some(previous) = self.begin_check() {
             ctx.request_repaint();
-            self.run_check(ctx, auto, false);
+            self.run_check(ctx, auto, Some(previous));
         }
     }
 
-    fn run_check(&self, ctx: &egui::Context, auto: bool, manual: bool) {
+    fn run_check(&self, ctx: &egui::Context, auto: bool, previous: Option<State>) {
         match fetch_latest() {
             Ok(Some(rel)) if auto => {
                 // Не публикуем промежуточное `Available`: операция всё ещё занята.
@@ -203,7 +202,7 @@ impl Updater {
             }
             Ok(Some(rel)) => self.set(State::Available(rel), ctx),
             Ok(None) => self.set(State::UpToDate, ctx),
-            Err(e) if manual => self.set(State::Error(e), ctx),
+            Err(e) if previous.is_none() => self.set(State::Error(e), ctx),
             Err(e) => {
                 eprintln!("Voice Mixer: {e}");
                 // The release build runs without a console. Keep only the latest error.
@@ -211,7 +210,7 @@ impl Updater {
                     crate::config::Config::path().with_file_name("update-error.log"),
                     &e,
                 );
-                self.set(State::Idle, ctx);
+                self.set(previous.unwrap_or(State::Idle), ctx);
             }
         }
     }
@@ -549,8 +548,19 @@ fn copy_verified(
                 .checked_sub(virtual_start)
                 .is_some_and(|offset| offset < raw_size);
     }
+    let section_alignment = dword(pe + 56);
+    let file_alignment = dword(pe + 60);
+    let subsystem = u16::from_le_bytes([head[pe + 92], head[pe + 93]]);
     if u64::from(header_size) < header_end as u64
         || u64::from(header_size) > size
+        || !matches!(subsystem, 2 | 3)
+        || !section_alignment.is_power_of_two()
+        || !file_alignment.is_power_of_two()
+        || !(512..=65_536).contains(&file_alignment)
+        || section_alignment < file_alignment
+        || (section_alignment < 4096 && section_alignment != file_alignment)
+        || header_size % file_alignment != 0
+        || image_size % section_alignment != 0
         || entry == 0
         || entry >= image_size
         || !entry_is_mapped
@@ -880,7 +890,7 @@ mod tests {
                 let gate = Arc::clone(&gate);
                 std::thread::spawn(move || {
                     gate.wait();
-                    updater.begin_check()
+                    updater.begin_check().is_some()
                 })
             })
             .collect();
@@ -902,19 +912,19 @@ mod tests {
         stale.url.push_str("?stale");
         assert!(!updater.begin_install(&stale));
         assert!(updater.begin_install(&rel));
-        assert!(!updater.begin_check());
+        assert!(updater.begin_check().is_none());
         assert!(!updater.begin_install(&rel));
         updater.set(State::Ready(rel.version.clone()), &ctx);
-        assert!(!updater.begin_check());
+        assert!(updater.begin_check().is_none());
         assert!(!updater.begin_install(&rel));
         updater.set(State::Error("temporary error".into()), &ctx);
-        assert!(updater.begin_check());
+        assert!(updater.begin_check().is_some());
         {
             let mut inner = updater.inner.lock().unwrap();
             inner.state = State::Error("rollback failed".into());
             inner.recovery_required = true;
         }
-        assert!(!updater.begin_check());
+        assert!(updater.begin_check().is_none());
     }
 
     #[test]
@@ -954,6 +964,9 @@ mod tests {
         }
         for (offset, value) in [
             (104, 4096u32),
+            (120, 4096),
+            (124, 512),
+            (156, 2),
             (144, 8192),
             (148, 512),
             (340, 4096),
@@ -976,6 +989,12 @@ mod tests {
             .windows(2)
             .all(|p| p[0].downloaded < p[1].downloaded));
         assert_eq!(written.as_slice(), data.as_slice());
+        for offset in [120, 124, 156] {
+            let mut invalid = data.clone();
+            invalid[offset..offset + 4].fill(0);
+            let sha = format!("{:x}", Sha256::digest(&invalid));
+            assert!(copy_verified(&invalid[..], io::sink(), size, &sha, |_| {}).is_err());
+        }
         assert!(copy_verified(&data[..], io::sink(), size + 1, &sha, |_| {}).is_err());
         let mut written = Vec::new();
         assert!(copy_verified(&data[..], &mut written, size - 1, &sha, |_| {}).is_err());

@@ -6,7 +6,7 @@
 
 **Смешивает голос с микрофона, звук выбранных приложений и Soundpad в один виртуальный микрофон.**
 
-![Version](https://img.shields.io/badge/version-0.7.6-7c5cff?style=flat-square)
+![Version](https://img.shields.io/badge/version-0.7.7-7c5cff?style=flat-square)
 ![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11-0078d4?style=flat-square)
 ![Language](https://img.shields.io/badge/rust-stable-f74c00?style=flat-square)
 ![License](https://img.shields.io/badge/license-MIT-2ea043?style=flat-square)

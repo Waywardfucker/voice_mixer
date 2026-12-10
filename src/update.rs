@@ -315,11 +315,19 @@ fn release_checksum(
         })
         .transpose()?;
     if let Some(sidecar) = release_asset(rel, SUM_NAME)? {
-        let checksum = parse_sidecar(&load_sidecar(sidecar)?)?;
-        if digest.as_ref().is_some_and(|digest| digest != &checksum) {
-            return Err("Контрольные суммы GitHub и файла SHA-256 не совпадают".into());
+        match load_sidecar(sidecar).and_then(|bytes| parse_sidecar(&bytes)) {
+            Ok(checksum) => {
+                if digest.as_ref().is_some_and(|digest| digest != &checksum) {
+                    return Err("Контрольные суммы GitHub и файла SHA-256 не совпадают".into());
+                }
+                return Ok(checksum);
+            }
+            Err(error) if digest.is_some() => {
+                eprintln!("Voice Mixer: не удалось проверить sidecar {SUM_NAME}: {error}; используется digest GitHub");
+                return Ok(digest.unwrap());
+            }
+            Err(error) => return Err(error),
         }
-        return Ok(checksum);
     }
     digest.ok_or_else(|| "в релизе нет контрольной суммы SHA-256, установка отключена".into())
 }
@@ -876,6 +884,10 @@ mod tests {
             HASH
         );
         assert!(release_checksum(&rel, &rel.assets[0], |_| Ok(vec![b'0'; 64])).is_err());
+        assert_eq!(
+            release_checksum(&rel, &rel.assets[0], |_| Err("timeout".into())).unwrap(),
+            HASH
+        );
         rel.assets[0].digest = Some("sha256:broken".into());
         assert!(release_checksum(&rel, &rel.assets[0], |_| unreachable!()).is_err());
     }

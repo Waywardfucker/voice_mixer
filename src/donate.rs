@@ -252,7 +252,7 @@ impl Data {
 fn format_updated(value: &str) -> String {
     let time = value.split('T').nth(1).unwrap_or(value);
     let time = time.split('.').next().unwrap_or(time).trim_end_matches('Z');
-    if time.len() >= 8 {
+    if time.chars().count() >= 8 {
         time.chars().take(8).collect()
     } else {
         "только что".into()

@@ -6,7 +6,7 @@
 
 **Смешивает голос с микрофона, звук выбранных приложений и Soundpad в один виртуальный микрофон.**
 
-![Version](https://img.shields.io/badge/version-0.7.5-7c5cff?style=flat-square)
+![Version](https://img.shields.io/badge/version-0.7.6-7c5cff?style=flat-square)
 ![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11-0078d4?style=flat-square)
 ![Language](https://img.shields.io/badge/rust-stable-f74c00?style=flat-square)
 ![License](https://img.shields.io/badge/license-MIT-2ea043?style=flat-square)
@@ -220,7 +220,7 @@ cd voice_mixer
 cargo build --release
 ```
 
-Готовый файл: `target\release\voice-mixer.exe`. Для запуска сразу в трее: `voice-mixer.exe --minimized`. Как выпускать релизы: [RELEASE.md](RELEASE.md).
+Готовый файл: `target\release\voice-mixer.exe`. Автозапуск Windows использует `--autostart` и оставляет окно в трее независимо от настройки закрытия окна. Для запуска сразу в трее также подходит `voice-mixer.exe --minimized`; без этих флагов окно открывается как обычно. Как выпускать релизы: [RELEASE.md](RELEASE.md).
 
 <details>
 <summary><strong>Стек и структура проекта</strong></summary>

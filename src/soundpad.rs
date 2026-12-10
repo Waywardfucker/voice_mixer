@@ -81,19 +81,29 @@ impl Pad {
         self.voices.lock().unwrap().iter().any(|v| v.path == path)
     }
 
-    /// Пути играющих сейчас звуков одним снимком (интерфейс берёт его раз за кадр,
-    /// а не блокирует аудио по разу на каждую плитку).
-    pub fn playing_paths(&self) -> Vec<String> {
-        let mut v: Vec<String> = self
-            .voices
+    /// Один снимок на кадр. Если звук запущен несколько раз, показываем последний голос.
+    pub fn playback_snapshot(&self) -> HashMap<String, f32> {
+        self.voices
             .lock()
             .unwrap()
             .iter()
-            .map(|x| x.path.clone())
-            .collect();
-        v.sort();
-        v.dedup();
-        v
+            .map(|v| {
+                let progress = (v.pos as f32 / v.data.len().max(1) as f32).clamp(0.0, 1.0);
+                (v.path.clone(), progress)
+            })
+            .collect()
+    }
+
+    pub fn set_playing_volume(&self, path: &str, volume: f32) {
+        for voice in self
+            .voices
+            .lock()
+            .unwrap()
+            .iter_mut()
+            .filter(|v| v.path == path)
+        {
+            voice.vol = volume;
+        }
     }
 
     pub fn stop_all(&self) {

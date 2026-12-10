@@ -1,0 +1,395 @@
+//! Per-user Windows Start menu registration without a helper process or elevation.
+
+use std::ffi::{c_void, OsStr};
+use std::io;
+use std::marker::PhantomData;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::path::PathBuf;
+use std::ptr::{null, null_mut};
+
+// Keep this stable across updates and executable moves; it groups the window
+// and Start menu shortcut under the same taskbar identity.
+const APP_ID: &str = "Waywardfucker.VoiceMixer";
+const APP_NAME: &str = "Voice Mixer";
+
+/// Call once on the main thread before creating any windows. Shortcut I/O
+/// runs in a separate STA and is best effort; it never prevents startup.
+pub(crate) fn init() {
+    let app_id = wide(OsStr::new(APP_ID));
+    if let Err(err) = check(unsafe { SetCurrentProcessExplicitAppUserModelID(app_id.as_ptr()) }) {
+        eprintln!("Voice Mixer: could not set the Windows app ID: {err}");
+    }
+
+    if let Err(err) = std::thread::Builder::new()
+        .name("start-menu".into())
+        .spawn(move || {
+            if let Err(err) = ensure_shortcut(&app_id) {
+                eprintln!("Voice Mixer: could not register the Start menu shortcut: {err}");
+            }
+        })
+    {
+        eprintln!("Voice Mixer: could not start the Start menu worker: {err}");
+    }
+}
+
+fn ensure_shortcut(app_id: &[u16]) -> io::Result<()> {
+    let exe = std::env::current_exe()?;
+    let exe_dir = exe
+        .parent()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "no executable directory"))?;
+    let exe_path = wide(exe.as_os_str());
+    let working_dir = wide(exe_dir.as_os_str());
+    let description = wide(OsStr::new(APP_NAME));
+    let _apartment = Apartment::enter()?;
+    let programs = programs_folder()?;
+    std::fs::create_dir_all(&programs)?;
+    let shortcut = programs.join(format!("{APP_NAME}.lnk"));
+    let shortcut_path = wide(shortcut.as_os_str());
+
+    // Don't rewrite an unchanged shortcut on every launch. Loading in read
+    // mode and querying the raw target avoids asking the Shell to resolve it.
+    if shortcut.is_file() {
+        let link = Com::<ShellLinkVtable>::shell_link()?;
+        let persist = link.query::<PersistFileVtable>(&IID_PERSIST_FILE)?;
+        if check(unsafe { (persist.vtable().load)(persist.ptr, shortcut_path.as_ptr(), 0) }).is_ok()
+            && link.matches_shortcut(&exe_path)
+            && link
+                .query::<PropertyStoreVtable>(&IID_PROPERTY_STORE)?
+                .has_app_id(app_id)
+        {
+            return Ok(());
+        }
+    }
+
+    // Start with a fresh Shell Link so a stale link cannot carry over old
+    // launch arguments or other settings. Resource index 0 is the exe icon.
+    let link = Com::<ShellLinkVtable>::shell_link()?;
+    let persist = link.query::<PersistFileVtable>(&IID_PERSIST_FILE)?;
+    let props = link.query::<PropertyStoreVtable>(&IID_PROPERTY_STORE)?;
+    let v = link.vtable();
+    let app_id_value = PropVariant {
+        vt: VT_LPWSTR,
+        reserved: [0; 3],
+        data: PropVariantData {
+            string: app_id.as_ptr().cast_mut(),
+        },
+    };
+    // The input PROPVARIANT borrows app_id; SetValue copies it. Only variants
+    // returned by GetValue are owned and must be cleared by the caller.
+    unsafe {
+        check((v.set_path)(link.ptr, exe_path.as_ptr()))?;
+        check((v.set_working_directory)(link.ptr, working_dir.as_ptr()))?;
+        check((v.set_description)(link.ptr, description.as_ptr()))?;
+        check((v.set_icon_location)(link.ptr, exe_path.as_ptr(), 0))?;
+        check((props.vtable().set_value)(
+            props.ptr,
+            &PKEY_APP_ID,
+            &app_id_value,
+        ))?;
+        check((props.vtable().commit)(props.ptr))?;
+        check((persist.vtable().save)(
+            persist.ptr,
+            shortcut_path.as_ptr(),
+            1,
+        ))
+    }
+}
+
+fn wide(value: &OsStr) -> Vec<u16> {
+    value.encode_wide().chain(std::iter::once(0)).collect()
+}
+
+fn programs_folder() -> io::Result<PathBuf> {
+    let mut path = null_mut();
+    // KF_FLAG_DONT_VERIFY lets create_dir_all handle a missing folder.
+    let result =
+        check(unsafe { SHGetKnownFolderPath(&FOLDERID_PROGRAMS, 0x4000, null_mut(), &mut path) });
+    let programs = result.and_then(|()| {
+        if path.is_null() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "no Programs folder",
+            ));
+        }
+        Ok(PathBuf::from(std::ffi::OsString::from_wide(unsafe {
+            wide_slice(path)
+        })))
+    });
+    // The Shell can allocate the path even when returning an error.
+    unsafe { CoTaskMemFree(path.cast()) };
+    programs
+}
+
+/// `value` must point to a readable, NUL-terminated UTF-16 string and stay
+/// alive throughout use of the returned slice.
+unsafe fn wide_slice<'a>(value: *const u16) -> &'a [u16] {
+    let mut len = 0;
+    while unsafe { *value.add(len) } != 0 {
+        len += 1;
+    }
+    unsafe { std::slice::from_raw_parts(value, len) }
+}
+
+// Minimal Win32 bindings, in SDK vtable order. Unused entries are pointer
+// slots. HRESULT failures do not use GetLastError.
+type HResult = i32;
+
+fn check(hr: HResult) -> io::Result<()> {
+    if hr < 0 {
+        Err(io::Error::other(format!("HRESULT 0x{:08X}", hr as u32)))
+    } else {
+        Ok(())
+    }
+}
+
+struct Apartment;
+
+impl Apartment {
+    fn enter() -> io::Result<Self> {
+        check(unsafe { CoInitializeEx(null_mut(), 0x2) })?; // COINIT_APARTMENTTHREADED
+        Ok(Self)
+    }
+}
+
+impl Drop for Apartment {
+    fn drop(&mut self) {
+        unsafe { CoUninitialize() };
+    }
+}
+
+struct Com<V> {
+    ptr: *mut c_void,
+    table: PhantomData<V>,
+}
+
+impl<V> Com<V> {
+    fn vtable(&self) -> &V {
+        // COM returns an interface pointer whose first word points to its vtable.
+        unsafe { &**self.ptr.cast::<*const V>() }
+    }
+
+    fn query<T>(&self, iid: &Guid) -> io::Result<Com<T>> {
+        let mut ptr = null_mut();
+        check(unsafe { (self.unknown().query_interface)(self.ptr, iid, &mut ptr) })?;
+        Ok(Com {
+            ptr,
+            table: PhantomData,
+        })
+    }
+
+    fn unknown(&self) -> &UnknownVtable {
+        unsafe { &**self.ptr.cast::<*const UnknownVtable>() }
+    }
+}
+
+impl<V> Drop for Com<V> {
+    fn drop(&mut self) {
+        unsafe { (self.unknown().release)(self.ptr) };
+    }
+}
+
+impl Com<ShellLinkVtable> {
+    fn shell_link() -> io::Result<Self> {
+        let mut ptr = null_mut();
+        check(unsafe {
+            CoCreateInstance(
+                &CLSID_SHELL_LINK,
+                null_mut(),
+                1,
+                &IID_SHELL_LINK_W,
+                &mut ptr,
+            )
+        })?; // CLSCTX_INPROC_SERVER
+        Ok(Self {
+            ptr,
+            table: PhantomData,
+        })
+    }
+
+    fn matches_shortcut(&self, expected: &[u16]) -> bool {
+        let v = self.vtable();
+        let mut actual = vec![0u16; expected.len().max(260)];
+        let matches_path = |buf: &[u16]| buf.starts_with(expected);
+        let mut icon_index = 0;
+        let mut args = [0u16; 2];
+        unsafe {
+            check((v.get_path)(
+                self.ptr,
+                actual.as_mut_ptr(),
+                actual.len() as i32,
+                null_mut(),
+                4, // SLGP_RAWPATH
+            ))
+            .is_ok()
+                && matches_path(&actual)
+                && {
+                    actual.fill(0);
+                    check((v.get_icon_location)(
+                        self.ptr,
+                        actual.as_mut_ptr(),
+                        actual.len() as i32,
+                        &mut icon_index,
+                    ))
+                    .is_ok()
+                }
+                && matches_path(&actual)
+                && icon_index == 0
+                && check((v.get_arguments)(
+                    self.ptr,
+                    args.as_mut_ptr(),
+                    args.len() as i32,
+                ))
+                .is_ok()
+                && args[0] == 0
+        }
+    }
+}
+
+impl Com<PropertyStoreVtable> {
+    fn has_app_id(&self, expected: &[u16]) -> bool {
+        let mut value = PropVariant {
+            vt: 0, // VT_EMPTY
+            reserved: [0; 3],
+            data: PropVariantData { width: [0; 2] },
+        };
+        unsafe {
+            let matched = check((self.vtable().get_value)(
+                self.ptr,
+                &PKEY_APP_ID,
+                &mut value,
+            ))
+            .is_ok()
+                && value.vt == VT_LPWSTR
+                && !value.data.string.is_null()
+                && wide_slice(value.data.string) == &expected[..expected.len() - 1];
+            PropVariantClear(&mut value);
+            matched
+        }
+    }
+}
+
+#[repr(C)]
+struct UnknownVtable {
+    query_interface:
+        unsafe extern "system" fn(*mut c_void, *const Guid, *mut *mut c_void) -> HResult,
+    _add_ref: *const c_void,
+    release: unsafe extern "system" fn(*mut c_void) -> u32,
+}
+
+#[repr(C)]
+struct ShellLinkVtable {
+    _unknown: UnknownVtable,
+    get_path: unsafe extern "system" fn(*mut c_void, *mut u16, i32, *mut c_void, u32) -> HResult,
+    _get_id_list: *const c_void,
+    _set_id_list: *const c_void,
+    _get_description: *const c_void,
+    set_description: unsafe extern "system" fn(*mut c_void, *const u16) -> HResult,
+    _get_working_directory: *const c_void,
+    set_working_directory: unsafe extern "system" fn(*mut c_void, *const u16) -> HResult,
+    get_arguments: unsafe extern "system" fn(*mut c_void, *mut u16, i32) -> HResult,
+    _set_arguments: *const c_void,
+    _get_hotkey: *const c_void,
+    _set_hotkey: *const c_void,
+    _get_show_cmd: *const c_void,
+    _set_show_cmd: *const c_void,
+    get_icon_location: unsafe extern "system" fn(*mut c_void, *mut u16, i32, *mut i32) -> HResult,
+    set_icon_location: unsafe extern "system" fn(*mut c_void, *const u16, i32) -> HResult,
+    _set_relative_path: *const c_void,
+    _resolve: *const c_void,
+    set_path: unsafe extern "system" fn(*mut c_void, *const u16) -> HResult,
+}
+
+#[repr(C)]
+struct PersistFileVtable {
+    _unknown: UnknownVtable,
+    _get_class_id: *const c_void,
+    _is_dirty: *const c_void,
+    load: unsafe extern "system" fn(*mut c_void, *const u16, u32) -> HResult,
+    save: unsafe extern "system" fn(*mut c_void, *const u16, i32) -> HResult,
+}
+
+#[repr(C)]
+struct PropertyStoreVtable {
+    _unknown: UnknownVtable,
+    _get_count: *const c_void,
+    _get_at: *const c_void,
+    get_value:
+        unsafe extern "system" fn(*mut c_void, *const PropertyKey, *mut PropVariant) -> HResult,
+    set_value:
+        unsafe extern "system" fn(*mut c_void, *const PropertyKey, *const PropVariant) -> HResult,
+    commit: unsafe extern "system" fn(*mut c_void) -> HResult,
+}
+
+#[repr(C)]
+struct Guid(u32, u16, u16, [u8; 8]);
+
+#[repr(C)]
+struct PropertyKey {
+    fmtid: Guid,
+    pid: u32,
+}
+
+#[repr(C)]
+union PropVariantData {
+    string: *mut u16,
+    width: [usize; 2], // room and alignment for counted-array PROPVARIANT members
+}
+
+#[repr(C, align(8))]
+struct PropVariant {
+    vt: u16,
+    reserved: [u16; 3],
+    data: PropVariantData,
+}
+
+const VT_LPWSTR: u16 = 31;
+const FOLDERID_PROGRAMS: Guid = Guid(
+    0xa77f5d77,
+    0x2e2b,
+    0x44c3,
+    [0xa6, 0xa2, 0xab, 0xa6, 0x01, 0x05, 0x4a, 0x51],
+);
+const CLSID_SHELL_LINK: Guid = Guid(0x00021401, 0, 0, [0xc0, 0, 0, 0, 0, 0, 0, 0x46]);
+const IID_SHELL_LINK_W: Guid = Guid(0x000214f9, 0, 0, [0xc0, 0, 0, 0, 0, 0, 0, 0x46]);
+const IID_PERSIST_FILE: Guid = Guid(0x0000010b, 0, 0, [0xc0, 0, 0, 0, 0, 0, 0, 0x46]);
+const IID_PROPERTY_STORE: Guid = Guid(
+    0x886d8eeb,
+    0x8cf2,
+    0x4446,
+    [0x8d, 0x02, 0xcd, 0xba, 0x1d, 0xbd, 0xcf, 0x99],
+);
+const PKEY_APP_ID: PropertyKey = PropertyKey {
+    fmtid: Guid(
+        0x9f4c2855,
+        0x9f79,
+        0x4b39,
+        [0xa8, 0xd0, 0xe1, 0xd4, 0x2d, 0xe1, 0xd5, 0xf3],
+    ),
+    pid: 5,
+};
+
+#[link(name = "shell32")]
+extern "system" {
+    fn SetCurrentProcessExplicitAppUserModelID(app_id: *const u16) -> HResult;
+    fn SHGetKnownFolderPath(
+        id: *const Guid,
+        flags: u32,
+        token: *mut c_void,
+        path: *mut *mut u16,
+    ) -> HResult;
+}
+
+#[link(name = "ole32")]
+extern "system" {
+    fn CoInitializeEx(reserved: *mut c_void, coinit: u32) -> HResult;
+    fn CoUninitialize();
+    fn CoTaskMemFree(ptr: *mut c_void);
+    fn CoCreateInstance(
+        clsid: *const Guid,
+        outer: *mut c_void,
+        context: u32,
+        iid: *const Guid,
+        result: *mut *mut c_void,
+    ) -> HResult;
+    fn PropVariantClear(value: *mut PropVariant) -> HResult;
+}

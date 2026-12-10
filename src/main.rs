@@ -5,6 +5,8 @@ mod donate;
 mod dsp;
 mod engine;
 mod soundpad;
+#[cfg(windows)]
+mod start_menu;
 mod update;
 mod voice;
 
@@ -152,11 +154,15 @@ const PRESETS: [(&str, &str); 6] = [
 ];
 
 fn main() -> eframe::Result<()> {
-    let minimized = std::env::args().any(|a| a == "--minimized");
-    let after_update = std::env::args().any(|a| a == "--after-update");
-    if !acquire_single_instance(minimized, after_update) {
+    let start_in_tray = std::env::args_os().skip(1).any(|arg| tray_launch_arg(&arg));
+    let after_update = std::env::args_os()
+        .skip(1)
+        .any(|arg| arg == "--after-update");
+    if !acquire_single_instance(start_in_tray, after_update) {
         return Ok(());
     }
+    #[cfg(windows)]
+    start_menu::init();
     update::cleanup_old();
     let cfg = Config::load();
     cfg.save();
@@ -165,8 +171,8 @@ fn main() -> eframe::Result<()> {
     let shared = Shared::new();
     let tx = engine::spawn(shared.clone(), cfg.clone());
 
-    let hidden = minimized && cfg.tray_on_close;
-    VISIBLE.store(!hidden, Ordering::Relaxed);
+    migrate_autostart();
+    VISIBLE.store(!start_in_tray, Ordering::Relaxed);
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Voice Mixer")
@@ -178,7 +184,7 @@ fn main() -> eframe::Result<()> {
                 width: 128,
                 height: 128,
             })
-            .with_visible(!hidden),
+            .with_visible(!start_in_tray),
         // eframe 0.29 uses Glow here; keep the renderer explicit for the Windows startup path.
         renderer: eframe::Renderer::Glow,
         ..Default::default()
@@ -222,13 +228,15 @@ enum Target {
     Bind(usize),
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 enum Act {
     Sound(u64),
     Action(String),
 }
 
 /// Состояние, доступное потоку горячих клавиш (работает и когда окно скрыто в трее).
+static LAST_BIND: Mutex<Option<(Act, Instant)>> = Mutex::new(None);
+
 struct HotRt {
     cfg: Arc<Mutex<Config>>,
     tx: Mutex<Sender<Config>>,
@@ -246,6 +254,13 @@ impl HotRt {
                 }
             }
             Act::Action(name) => {
+                if let Some(id) = name
+                    .strip_prefix("sound:")
+                    .and_then(|id| id.parse::<u64>().ok())
+                {
+                    self.run(Act::Sound(id), ctx);
+                    return;
+                }
                 if name == "stop_sounds" {
                     self.shared.pad.stop_all();
                     return;
@@ -340,7 +355,9 @@ fn start_hotkey_thread(ctx: egui::Context, map: Arc<Mutex<HashMap<u32, Act>>>, r
                 }
                 let act = map.lock().unwrap().get(&ev.id).cloned();
                 if let Some(a) = act {
+                    *LAST_BIND.lock().unwrap() = Some((a.clone(), Instant::now()));
                     rt.run(a, &ctx);
+                    ctx.request_repaint();
                 }
             }
         })
@@ -365,6 +382,12 @@ fn bind_actions(cfg: &Config) -> Vec<(String, String)> {
         ("show_window".into(), "Показать окно".into()),
         ("voice_toggle".into(), "Смена голоса вкл / выкл".into()),
     ];
+    for sound in &cfg.sounds {
+        v.push((
+            format!("sound:{}", sound.id),
+            format!("Звук: {}", sound.name),
+        ));
+    }
     for vc in &cfg.voices {
         v.push((format!("voice:{}", vc.id), format!("Голос: {}", vc.name)));
     }
@@ -549,6 +572,8 @@ struct App {
     hk_paused: bool,
     cfg_prev: Config,
     was_visible: bool,
+    repaint_until: Option<Instant>,
+    next_tray_retry: Instant,
     donate: donate::Data,
     hk_msgs: Vec<String>,
     capture: Option<Target>,
@@ -563,7 +588,7 @@ struct App {
     upd: Arc<update::Updater>,
     upd_dismissed: String,
     upd_msg: String,
-    pad_playing: Vec<String>,
+    pad_playing: HashMap<String, f32>,
     // Soundpad: поиск, фильтры, страницы
     pad_search: String,
     pad_group: String,
@@ -619,6 +644,8 @@ impl App {
             hk_paused: false,
             cfg_prev,
             was_visible: false,
+            repaint_until: None,
+            next_tray_retry: Instant::now() + Duration::from_secs(2),
             donate: donate::Data::new(),
             hk_msgs: Vec::new(),
             capture: None,
@@ -633,7 +660,7 @@ impl App {
             upd,
             upd_dismissed: String::new(),
             upd_msg: String::new(),
-            pad_playing: Vec::new(),
+            pad_playing: HashMap::new(),
             pad_search: String::new(),
             pad_group: String::new(),
             pad_page: 0,
@@ -765,7 +792,7 @@ impl App {
         } else if key.is_empty() {
             "бинд: не задан".to_string()
         } else {
-            format!("бинд: {key}")
+            key.replace('+', "  +  ")
         };
         let btn = egui::Button::new(RichText::new(label).color(if capturing {
             Color32::WHITE
@@ -829,8 +856,8 @@ impl App {
 
         self.ui_update_banner(ui);
 
-        // ── Вкладки ──
-        ui.horizontal(|ui| {
+        // Вкладки переносятся на следующую строку при узком окне или высоком DPI.
+        ui.horizontal_wrapped(|ui| {
             for (t, label) in [
                 (Tab::Mixer, "Микшер"),
                 (Tab::Mic, "Микрофон"),
@@ -840,16 +867,22 @@ impl App {
                 (Tab::Settings, "Настройки"),
             ] {
                 let sel = self.tab == t;
-                let txt = RichText::new(label).size(15.0).strong().color(if sel {
-                    Color32::WHITE
-                } else {
-                    pal().dim
-                });
+                let txt = RichText::new(format!("     {label}"))
+                    .size(16.0)
+                    .strong()
+                    .color(if sel { Color32::WHITE } else { pal().dim });
                 let btn = egui::Button::new(txt)
                     .fill(if sel { pal().accent } else { pal().card })
                     .rounding(8.0)
                     .min_size(vec2(76.0, 30.0));
-                if ui.add(btn).clicked() {
+                let response = ui.add(btn);
+                nav_icon(
+                    ui.painter(),
+                    response.rect.left_center() + vec2(20.0, 0.0),
+                    t,
+                    if sel { Color32::WHITE } else { pal().dim },
+                );
+                if response.clicked() {
                     self.tab = t;
                 }
             }
@@ -877,15 +910,57 @@ impl App {
 
         // ── Итоговый уровень ──
         card(ui, "Итоговый уровень", |ui| {
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("На выходе").small().color(pal().dim));
-                meter(ui, shared.out_level(), ui.available_width());
+            let level = shared.out_level().clamp(0.0, 1.0);
+            let width = ui.available_width();
+            let (rect, _) = ui.allocate_exact_size(vec2(width, 28.0), Sense::hover());
+            let painter = ui.painter();
+            let segment = rect.width() / 36.0;
+            for i in 0..36 {
+                let t = (i + 1) as f32 / 36.0;
+                let lit = t <= level.sqrt();
+                let color = if !lit {
+                    pal().border
+                } else if t > 0.92 {
+                    RED
+                } else if t > 0.76 {
+                    YELLOW
+                } else {
+                    pal().accent_light
+                };
+                let start = rect.left_top() + vec2(i as f32 * segment, 0.0);
+                painter.rect_filled(
+                    egui::Rect::from_min_size(start, vec2((segment - 2.0).max(0.0), 28.0)),
+                    2.0,
+                    color,
+                );
+            }
+            ui.horizontal_wrapped(|ui| {
+                egui::ComboBox::from_id_salt("mixer_output")
+                    .selected_text(if self.cfg.output.is_empty() {
+                        "Выбрать выход"
+                    } else {
+                        self.cfg.output.as_str()
+                    })
+                    .show_ui(ui, |ui| {
+                        for device in &info.out_devices {
+                            ui.selectable_value(&mut self.cfg.output, device.clone(), device);
+                        }
+                    });
+                let label = if self.cfg.monitor_on {
+                    "Выключить прослушивание"
+                } else {
+                    "Слышать микс"
+                };
+                if ui
+                    .add(egui::Button::new(label).selected(self.cfg.monitor_on))
+                    .clicked()
+                {
+                    self.cfg.monitor_on = !self.cfg.monitor_on;
+                }
+                if self.cfg.monitor_on && !info.monitor_status.is_empty() {
+                    ui.label(&info.monitor_status);
+                }
             });
-            ui.label(
-                RichText::new("Выбор выхода и прослушивание находятся на вкладке «Настройки».")
-                    .small()
-                    .color(pal().dim),
-            );
         });
 
         // ── Микрофон (кратко) ──
@@ -911,9 +986,15 @@ impl App {
             });
             let m = &mut self.cfg.mics[idx];
             sliders(ui, &mut m.volume, &mut m.delay_ms);
-            ui.checkbox(&mut m.muted, "Микрофон выключен (mute)");
+            if mute_button(ui, m.muted, true) {
+                m.muted = !m.muted;
+            }
             ui.horizontal(|ui| {
-                meter(ui, shared.mic.level(), ui.available_width());
+                meter(
+                    ui,
+                    if m.muted { 0.0 } else { shared.mic.level() },
+                    ui.available_width(),
+                );
             });
             ui.label(
                 RichText::new("Шумоподавление, фильтры, эквалайзер и компрессор настраиваются на вкладке «Микрофон».")
@@ -939,7 +1020,9 @@ impl App {
                         .map(|(_, s)| (s.status.lock().unwrap().clone(), s.level()))
                         .unwrap_or_default();
                     ui.horizontal(|ui| {
-                        ui.checkbox(&mut a.enabled, "");
+                        if mute_button(ui, !a.enabled, false) {
+                            a.enabled = !a.enabled;
+                        }
                         ui.label(RichText::new(&a.label).strong());
                         ui.label(RichText::new(&a.exe).small().color(pal().dim));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -992,7 +1075,7 @@ impl App {
 
     fn ui_pad(&mut self, ui: &mut egui::Ui) {
         let shared = self.shared.clone();
-        self.pad_playing = shared.pad.playing_paths();
+        self.pad_playing = shared.pad.playback_snapshot();
         card(ui, "Soundpad · звуки в микс", |ui| {
             ui.horizontal_wrapped(|ui| {
                 if ui.button("Добавить звуки…").clicked() {
@@ -1225,14 +1308,14 @@ impl App {
                     }
                 }
             } else {
-                let tile_w = 150.0_f32;
-                let cols =
-                    (((ui.available_width() + 8.0) / (tile_w + 8.0)).floor() as usize).max(1);
+                let width = ui.available_width();
+                let cols = (((width + 8.0) / 258.0).floor() as usize).max(1);
+                let tile_w = (width - 8.0 * (cols - 1) as f32) / cols as f32;
                 egui::Grid::new("pad_tiles")
                     .spacing([8.0, 8.0])
                     .show(ui, |ui| {
                         for (k, &i) in items.iter().enumerate() {
-                            self.sound_tile(ui, i, tile_w);
+                            ui.vertical(|ui| self.sound_tile(ui, i, tile_w));
                             if (k + 1) % cols == 0 {
                                 ui.end_row();
                             }
@@ -1268,7 +1351,8 @@ impl App {
                 s.group.trim().to_string(),
             )
         };
-        let playing = self.pad_playing.iter().any(|p| *p == path);
+        let progress = self.pad_playing.get(&path).copied();
+        let playing = progress.is_some();
         let capturing = self.capture == Some(Target::Sound(i));
         let (rect, resp) = ui.allocate_exact_size(vec2(w, 60.0), Sense::click());
         let p = pal();
@@ -1323,12 +1407,43 @@ impl App {
             }
         }
         let resp = resp.on_hover_text(format!("{path}\nПравый клик — настройки звука"));
-        if resp.clicked() {
-            self.play_sound(i);
-        }
-        resp.context_menu(|ui| {
-            self.sound_menu(ui, i);
+        let mut toggle = resp.clicked();
+        resp.context_menu(|ui| self.sound_menu(ui, i));
+        ui.add(
+            egui::ProgressBar::new(progress.unwrap_or(0.0))
+                .desired_width(w)
+                .desired_height(7.0),
+        );
+        ui.horizontal_wrapped(|ui| {
+            let action = if playing { "Стоп" } else { "Играть" };
+            toggle |= ui.button(action).clicked();
+            ui.spacing_mut().slider_width = (w * 0.32).min(108.0);
+            let volume = &mut self.cfg.sounds[i].volume;
+            if ui
+                .add(
+                    egui::Slider::new(volume, 0.0..=3.0)
+                        .custom_formatter(|v, _| format!("{:.0}%", v * 100.0))
+                        .custom_parser(|s| {
+                            s.trim()
+                                .trim_end_matches('%')
+                                .parse::<f64>()
+                                .ok()
+                                .map(|x| x / 100.0)
+                        }),
+                )
+                .on_hover_text("Громкость звука")
+                .changed()
+            {
+                self.shared.pad.set_playing_volume(&path, *volume);
+            }
         });
+        if toggle {
+            if playing {
+                self.shared.pad.stop(&path);
+            } else {
+                self.play_sound(i);
+            }
+        }
     }
 
     fn sound_menu(&mut self, ui: &mut egui::Ui, i: usize) {
@@ -1651,46 +1766,46 @@ impl App {
             return;
         }
 
-        // ── уровень ──
-        card(ui, "Уровень", |ui| {
-            let m = &mut self.cfg.mics[sel];
-            sliders(ui, &mut m.volume, &mut m.delay_ms);
-            slider_row(
-                ui,
-                "Усиление на входе",
-                &mut m.input_gain_db,
-                -20.0..=30.0,
-                " дБ",
-                0.5,
-            );
-            ui.checkbox(&mut m.muted, "Микрофон выключен (mute)");
-            if is_active {
-                ui.horizontal(|ui| {
-                    meter(ui, shared.mic.level(), ui.available_width());
+        responsive_pair(ui, |ui, left| {
+            if left {
+                card(ui, "Уровень", |ui| {
+                    let m = &mut self.cfg.mics[sel];
+                    sliders(ui, &mut m.volume, &mut m.delay_ms);
+                    slider_row(
+                        ui,
+                        "Усиление на входе",
+                        &mut m.input_gain_db,
+                        -20.0..=30.0,
+                        " дБ",
+                        0.5,
+                    );
+                    ui.checkbox(&mut m.muted, "Микрофон выключен (mute)");
+                    if is_active {
+                        ui.horizontal(|ui| {
+                            meter(ui, shared.mic.level(), ui.available_width());
+                        });
+                    }
                 });
-            }
-        });
+            } else {
+                card(ui, "Фильтры", |ui| {
+                    let m = &mut self.cfg.mics[sel];
+                    ui.checkbox(&mut m.invert_phase, "Инвертировать фазу");
+                    ui.checkbox(&mut m.mono, "Слить в моно");
+                    ui.checkbox(
+                        &mut m.hpf_on,
+                        "Фильтр низких частот (убирает гул и «бубнёж»)",
+                    );
+                    ui.add_enabled_ui(m.hpf_on, |ui| {
+                        slider_row(ui, "Частота среза", &mut m.hpf_hz, 20.0..=400.0, " Гц", 5.0);
+                        ui.checkbox(&mut m.hpf_steep, "Круче (24 дБ на октаву вместо 12)");
+                    });
+                });
 
-        // ── фильтры ──
-        card(ui, "Фильтры", |ui| {
-            let m = &mut self.cfg.mics[sel];
-            ui.checkbox(&mut m.invert_phase, "Инвертировать фазу");
-            ui.checkbox(&mut m.mono, "Слить в моно");
-            ui.checkbox(
-                &mut m.hpf_on,
-                "Фильтр низких частот (убирает гул и «бубнёж»)",
-            );
-            ui.add_enabled_ui(m.hpf_on, |ui| {
-                slider_row(ui, "Частота среза", &mut m.hpf_hz, 20.0..=400.0, " Гц", 5.0);
-                ui.checkbox(&mut m.hpf_steep, "Круче (24 дБ на октаву вместо 12)");
-            });
-        });
-
-        // ── шумоподавление ──
-        card(ui, "Шумоподавление · RNNoise", |ui| {
-            let m = &mut self.cfg.mics[sel];
-            ui.checkbox(&mut m.denoise_on, "Шумоподавление");
-            ui.add_enabled_ui(m.denoise_on, |ui| {
+                // ── шумоподавление ──
+                card(ui, "Шумоподавление · RNNoise", |ui| {
+                    let m = &mut self.cfg.mics[sel];
+                    ui.checkbox(&mut m.denoise_on, "Шумоподавление");
+                    ui.add_enabled_ui(m.denoise_on, |ui| {
                 pct_row(ui, "Сила", &mut m.denoise_amount, 0.0..=1.0);
                 ui.checkbox(&mut m.denoise_strong, "Усиленное: два прохода подряд (сильнее давит шум)");
                 ui.label(
@@ -1719,6 +1834,8 @@ impl App {
                     );
                 }
             });
+                });
+            }
         });
 
         // ── гейт по уровню ──
@@ -2200,65 +2317,67 @@ impl App {
             });
         });
 
-        card(ui, "Высота и тембр", |ui| {
-            let v = &mut self.cfg.voices[idx];
-            slider_row(
-                ui,
-                "Высота голоса",
-                &mut v.pitch_st,
-                -24.0..=24.0,
-                " полутонов",
-                0.5,
-            );
-            slider_row(
-                ui,
-                "Вибрато, частота",
-                &mut v.vibrato_hz,
-                0.0..=12.0,
-                " Гц",
-                0.1,
-            );
-            slider_row(
-                ui,
-                "Вибрато, глубина",
-                &mut v.vibrato_cents,
-                0.0..=100.0,
-                " цент",
-                1.0,
-            );
-            slider_row(
-                ui,
-                "Низкие (200 Гц)",
-                &mut v.tone_low_db,
-                -12.0..=12.0,
-                " дБ",
-                0.5,
-            );
-            slider_row(
-                ui,
-                "Средние (1,5 кГц)",
-                &mut v.tone_mid_db,
-                -12.0..=12.0,
-                " дБ",
-                0.5,
-            );
-            slider_row(
-                ui,
-                "Высокие (6 кГц)",
-                &mut v.tone_high_db,
-                -12.0..=12.0,
-                " дБ",
-                0.5,
-            );
-        });
-
-        card(ui, "Автотюн", |ui| {
-            let v = &mut self.cfg.voices[idx];
-            ui.checkbox(
-                &mut v.autotune,
-                "Подтягивать голос к нотам выбранного строя",
-            );
-            ui.add_enabled_ui(v.autotune, |ui| {
+        responsive_pair(ui, |ui, left| {
+            if left {
+                card(ui, "Высота и тембр", |ui| {
+                    let v = &mut self.cfg.voices[idx];
+                    slider_row(
+                        ui,
+                        "Высота голоса",
+                        &mut v.pitch_st,
+                        -24.0..=24.0,
+                        " полутонов",
+                        0.5,
+                    );
+                    slider_row(
+                        ui,
+                        "Вибрато, частота",
+                        &mut v.vibrato_hz,
+                        0.0..=12.0,
+                        " Гц",
+                        0.1,
+                    );
+                    slider_row(
+                        ui,
+                        "Вибрато, глубина",
+                        &mut v.vibrato_cents,
+                        0.0..=100.0,
+                        " цент",
+                        1.0,
+                    );
+                    slider_row(
+                        ui,
+                        "Низкие (200 Гц)",
+                        &mut v.tone_low_db,
+                        -12.0..=12.0,
+                        " дБ",
+                        0.5,
+                    );
+                    slider_row(
+                        ui,
+                        "Средние (1,5 кГц)",
+                        &mut v.tone_mid_db,
+                        -12.0..=12.0,
+                        " дБ",
+                        0.5,
+                    );
+                    slider_row(
+                        ui,
+                        "Высокие (6 кГц)",
+                        &mut v.tone_high_db,
+                        -12.0..=12.0,
+                        " дБ",
+                        0.5,
+                    );
+                });
+            } else {
+                card(ui, "Автотюн", |ui| {
+                    let v = &mut self.cfg.voices[idx];
+                    ui.checkbox(
+                        &mut v.autotune,
+                        "Подтягивать голос к нотам выбранного строя",
+                    );
+                    ui.add_enabled_ui(v.autotune, |ui| {
                 ui.horizontal(|ui| {
                     ui.label("Тональность");
                     egui::ComboBox::from_id_salt("at_key")
@@ -2287,6 +2406,8 @@ impl App {
                         .color(pal().dim),
                 );
             });
+                });
+            }
         });
 
         card(ui, "Эффекты", |ui| {
@@ -2434,6 +2555,14 @@ impl App {
                             });
                         let key = self.cfg.binds[i].key.clone();
                         self.key_button(ui, Target::Bind(i), &key);
+                        let fired = LAST_BIND.lock().unwrap().as_ref().is_some_and(|(act, at)| {
+                            matches!(act, Act::Action(action) if action == &cur)
+                                && at.elapsed() < Duration::from_millis(650)
+                        });
+                        if fired {
+                            dot(ui, GREEN, true);
+                            ui.ctx().request_repaint_after(Duration::from_millis(65));
+                        }
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if icon_btn(ui, Ic::Close) {
                                 remove = Some(i);
@@ -2547,70 +2676,78 @@ impl App {
             },
         );
 
-        // ── Soundpad ──
-        card(ui, "Soundpad", |ui| {
-            ui.checkbox(
-                &mut self.cfg.pad_exclusive,
-                "Новый звук останавливает предыдущий (по умолчанию)",
-            );
-            ui.label(
+        responsive_pair(ui, |ui, left| {
+            if left {
+                card(ui, "Поведение Soundpad", |ui| {
+                    ui.checkbox(
+                        &mut self.cfg.pad_exclusive,
+                        "Новый звук останавливает предыдущий (по умолчанию)",
+                    );
+                    ui.label(
                 RichText::new("Для отдельного звука можно выбрать другой режим: правый клик по плитке или список → «Режим».")
                     .small()
                     .color(pal().dim),
             );
-            ui.checkbox(
-                &mut self.cfg.pad_allow_bare,
-                "Разрешить бинды звуков без Ctrl, Alt и Shift",
-            );
-            ui.label(
+                    ui.checkbox(
+                        &mut self.cfg.pad_allow_bare,
+                        "Разрешить бинды звуков без Ctrl, Alt и Shift",
+                    );
+                    ui.label(
                 RichText::new("Одиночная клавиша перестанет работать в других программах, пока бинд задан. F1–F24 всегда разрешены.")
                     .small()
                     .color(pal().dim),
             );
-            ui.horizontal(|ui| {
-                ui.label("Громкость новых звуков");
-                ui.add(
-                    egui::Slider::new(&mut self.cfg.pad_default_volume, 0.0..=3.0)
-                        .custom_formatter(|v, _| format!("{:.0}%", v * 100.0))
-                        .custom_parser(|s| {
-                            s.trim()
-                                .trim_end_matches('%')
-                                .parse::<f64>()
-                                .ok()
-                                .map(|x| x / 100.0)
-                        }),
-                );
-            });
-        });
-
-        card(ui, "Тема оформления", |ui| {
-            ui.horizontal_wrapped(|ui| {
-                for (name, p) in THEMES.iter() {
-                    let sel = self.cfg.theme == *name;
-                    let (rect, resp) = ui.allocate_exact_size(vec2(112.0, 34.0), Sense::click());
-                    let painter = ui.painter();
-                    painter.rect_filled(rect, 8.0, p.card);
-                    painter.rect_stroke(
-                        rect,
-                        8.0,
-                        Stroke::new(
-                            if sel { 2.0_f32 } else { 1.0_f32 },
-                            if sel { p.accent_light } else { p.border },
-                        ),
-                    );
-                    painter.circle_filled(rect.left_center() + vec2(18.0, 0.0), 8.0, p.accent);
-                    painter.text(
-                        rect.left_center() + vec2(34.0, 0.0),
-                        egui::Align2::LEFT_CENTER,
-                        *name,
-                        egui::FontId::proportional(14.0),
-                        Color32::WHITE,
-                    );
-                    if resp.clicked() {
-                        self.cfg.theme = name.to_string();
-                    }
-                }
-            });
+                    ui.horizontal(|ui| {
+                        ui.label("Громкость новых звуков");
+                        ui.add(
+                            egui::Slider::new(&mut self.cfg.pad_default_volume, 0.0..=3.0)
+                                .custom_formatter(|v, _| format!("{:.0}%", v * 100.0))
+                                .custom_parser(|s| {
+                                    s.trim()
+                                        .trim_end_matches('%')
+                                        .parse::<f64>()
+                                        .ok()
+                                        .map(|x| x / 100.0)
+                                }),
+                        );
+                    });
+                });
+            } else {
+                card(ui, "Тема оформления", |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        for (name, p) in THEMES.iter() {
+                            let sel = self.cfg.theme == *name;
+                            let (rect, resp) =
+                                ui.allocate_exact_size(vec2(112.0, 34.0), Sense::click());
+                            let painter = ui.painter();
+                            painter.rect_filled(rect, 8.0, p.card);
+                            painter.rect_stroke(
+                                rect,
+                                8.0,
+                                Stroke::new(
+                                    if sel { 2.0_f32 } else { 1.0_f32 },
+                                    if sel { p.accent_light } else { p.border },
+                                ),
+                            );
+                            painter.circle_filled(
+                                rect.left_center() + vec2(18.0, 0.0),
+                                8.0,
+                                p.accent,
+                            );
+                            painter.text(
+                                rect.left_center() + vec2(34.0, 0.0),
+                                egui::Align2::LEFT_CENTER,
+                                *name,
+                                egui::FontId::proportional(14.0),
+                                Color32::WHITE,
+                            );
+                            if resp.clicked() {
+                                self.cfg.theme = name.to_string();
+                            }
+                        }
+                    });
+                });
+            }
         });
 
         card(ui, "Профили и конфиги", |ui| {
@@ -2880,24 +3017,55 @@ impl eframe::App for App {
             }
         }
 
+        // При входе в Windows Explorer может ещё не принять значок. Повторяем
+        // регистрацию, не показывая окно и не меняя настройку закрытия.
+        if self.tray.is_none()
+            && !VISIBLE.load(Ordering::Relaxed)
+            && Instant::now() >= self.next_tray_retry
+        {
+            self.tray = make_tray(ctx);
+            self.next_tray_retry = Instant::now() + Duration::from_secs(2);
+        }
+        let show = SHOW_REQUESTED.swap(false, Ordering::AcqRel) && !QUIT.load(Ordering::Relaxed);
+        if show {
+            VISIBLE.store(true, Ordering::Relaxed);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        }
         let minimized = ctx.input(|i| i.viewport().minimized).unwrap_or(false);
-        let visible = VISIBLE.load(Ordering::Relaxed) && !minimized;
-        if visible && !self.was_visible {
-            // После восстановления рисуем ещё один кадр: размер поверхности/DPI могут обновиться позже.
-            ctx.request_repaint_after(Duration::from_millis(32));
+        // Рисуем уже в кадре показа, не дожидаясь обновления флага minimized от winit.
+        let visible = VISIBLE.load(Ordering::Relaxed) && (show || !minimized);
+        if visible && (show || !self.was_visible) {
+            self.repaint_until = Some(Instant::now() + Duration::from_millis(350));
+        }
+        if VISIBLE.load(Ordering::Relaxed)
+            && self
+                .repaint_until
+                .is_some_and(|until| Instant::now() < until)
+        {
+            ctx.request_repaint_after(Duration::from_millis(16));
         }
         self.was_visible = visible;
         if visible && self.tab == Tab::Donate && self.donate_view == DonateView::Widgets {
             self.donate.start_if_needed();
         }
         self.donate.poll(ctx);
-        // Подготовить настоящий кадр Glow даже при старте со скрытым viewport.
+        // Пока окно в трее, не строим интерфейс.
         if visible {
             egui::CentralPanel::default()
                 .frame(egui::Frame::none().fill(pal().bg).inner_margin(16.0))
                 .show(ctx, |ui| {
                     egui::ScrollArea::vertical().show(ui, |ui| {
-                        self.ui(ui);
+                        let inset = ((ui.available_width() - 1320.0) * 0.5).max(0.0);
+                        egui::Frame::none()
+                            .inner_margin(egui::Margin {
+                                left: inset,
+                                right: inset,
+                                top: 0.0,
+                                bottom: 0.0,
+                            })
+                            .show(ui, |ui| self.ui(ui));
                     });
                 });
         }
@@ -2950,6 +3118,18 @@ impl eframe::App for App {
             250
         };
         ctx.request_repaint_after(Duration::from_millis(ms));
+    }
+}
+
+fn responsive_pair(ui: &mut egui::Ui, mut draw: impl FnMut(&mut egui::Ui, bool)) {
+    if ui.available_width() >= 960.0 {
+        ui.columns(2, |cols| {
+            draw(&mut cols[0], true);
+            draw(&mut cols[1], false);
+        });
+    } else {
+        ui.push_id("left", |ui| draw(ui, true));
+        ui.push_id("right", |ui| draw(ui, false));
     }
 }
 
@@ -3107,6 +3287,125 @@ enum Ic {
     Close,
 }
 
+fn nav_icon(p: &egui::Painter, c: egui::Pos2, tab: Tab, color: Color32) {
+    let stroke = Stroke::new(1.6, color);
+    let line = |a: (f32, f32), b: (f32, f32)| {
+        p.line_segment([c + vec2(a.0, a.1), c + vec2(b.0, b.1)], stroke);
+    };
+    match tab {
+        Tab::Mixer => {
+            for (x, y) in [(-5.0, 2.0), (0.0, -3.0), (5.0, 0.0)] {
+                line((x, -7.0), (x, 7.0));
+                p.circle_filled(c + vec2(x, y), 2.3, color);
+            }
+        }
+        Tab::Mic => {
+            p.rect_stroke(
+                egui::Rect::from_center_size(c - vec2(0.0, 2.0), vec2(6.0, 10.0)),
+                3.0,
+                stroke,
+            );
+            line((-5.0, 1.0), (0.0, 5.0));
+            line((5.0, 1.0), (0.0, 5.0));
+            line((0.0, 5.0), (0.0, 8.0));
+        }
+        Tab::Voices => {
+            for (x, h) in [(-6.0, 2.0), (-3.0, 5.0), (0.0, 7.0), (3.0, 4.0), (6.0, 2.0)] {
+                line((x, -h), (x, h));
+            }
+        }
+        Tab::Pad => {
+            for x in [-4.0, 4.0] {
+                for y in [-4.0, 4.0] {
+                    p.rect_stroke(
+                        egui::Rect::from_center_size(c + vec2(x, y), vec2(5.0, 5.0)),
+                        1.0,
+                        stroke,
+                    );
+                }
+            }
+        }
+        Tab::Binds => {
+            p.rect_stroke(
+                egui::Rect::from_center_size(c, vec2(15.0, 11.0)),
+                2.0,
+                stroke,
+            );
+            for x in [-4.0, 0.0, 4.0] {
+                p.circle_filled(c + vec2(x, -2.0), 0.9, color);
+            }
+            line((-4.0, 2.0), (4.0, 2.0));
+        }
+        Tab::Settings => {
+            p.circle_stroke(c, 5.0, stroke);
+            p.circle_stroke(c, 1.6, stroke);
+            for i in 0..8 {
+                let a = i as f32 * std::f32::consts::FRAC_PI_4;
+                let (x, y) = (a.cos(), a.sin());
+                line((x * 5.0, y * 5.0), (x * 7.5, y * 7.5));
+            }
+        }
+        Tab::Donate => {}
+    }
+}
+
+fn mute_button(ui: &mut egui::Ui, muted: bool, mic: bool) -> bool {
+    let label = if muted {
+        "    Включить"
+    } else {
+        "    Заглушить"
+    };
+    let fill = if muted {
+        RED.linear_multiply(0.30)
+    } else {
+        pal().card
+    };
+    let response = ui.add(
+        egui::Button::new(label)
+            .fill(fill)
+            .min_size(vec2(120.0, 34.0)),
+    );
+    let c = response.rect.left_center() + vec2(19.0, 0.0);
+    let color = if muted { RED } else { pal().accent_light };
+    let p = ui.painter();
+    if mic {
+        nav_icon(p, c, Tab::Mic, color);
+    } else {
+        p.add(egui::Shape::convex_polygon(
+            [
+                (-7.0, -3.0),
+                (-3.0, -3.0),
+                (2.0, -7.0),
+                (2.0, 7.0),
+                (-3.0, 3.0),
+                (-7.0, 3.0),
+            ]
+            .into_iter()
+            .map(|(x, y)| c + vec2(x, y))
+            .collect(),
+            color,
+            Stroke::NONE,
+        ));
+        if !muted {
+            p.line_segment(
+                [c + vec2(5.0, -4.0), c + vec2(7.0, 0.0)],
+                Stroke::new(1.5, color),
+            );
+            p.line_segment(
+                [c + vec2(7.0, 0.0), c + vec2(5.0, 4.0)],
+                Stroke::new(1.5, color),
+            );
+        }
+    }
+    if muted {
+        p.line_segment(
+            [c + vec2(-8.0, 8.0), c + vec2(8.0, -8.0)],
+            Stroke::new(2.0, color),
+        );
+    }
+    response.clicked()
+}
+
 fn icon_btn(ui: &mut egui::Ui, ic: Ic) -> bool {
     let (rect, resp) = ui.allocate_exact_size(vec2(28.0, 22.0), Sense::click());
     let bg = if resp.hovered() {
@@ -3193,9 +3492,17 @@ fn apply_style(ctx: &egui::Context) {
     }
     ctx.set_visuals(v);
     ctx.style_mut(|s| {
-        s.spacing.item_spacing = vec2(10.0, 8.0);
-        s.spacing.slider_width = 110.0;
-        s.spacing.button_padding = vec2(10.0, 5.0);
+        s.spacing.item_spacing = vec2(12.0, 10.0);
+        s.spacing.slider_width = 136.0;
+        s.spacing.interact_size.y = 30.0;
+        s.spacing.button_padding = vec2(13.0, 7.0);
+        for (role, size) in [
+            (egui::TextStyle::Body, 16.0),
+            (egui::TextStyle::Button, 16.0),
+            (egui::TextStyle::Small, 13.0),
+        ] {
+            s.text_styles.insert(role, egui::FontId::proportional(size));
+        }
     });
 }
 
@@ -3203,6 +3510,7 @@ fn apply_style(ctx: &egui::Context) {
 
 /// Окно видно на экране (не в трее и не свёрнуто). Когда нет, интерфейс не рисуется.
 static VISIBLE: AtomicBool = AtomicBool::new(true);
+static SHOW_REQUESTED: AtomicBool = AtomicBool::new(false);
 /// Пользователь выбрал «Выход»: закрытие окна больше не сворачивает в трей.
 static QUIT: AtomicBool = AtomicBool::new(false);
 /// Актуальный конфиг для сохранения при выходе.
@@ -3418,16 +3726,20 @@ fn proc_mem_mb() -> (usize, usize) {
 }
 
 fn show_window(ctx: &egui::Context) {
-    VISIBLE.store(true, Ordering::Relaxed);
-    // Сначала возвращаем окно средствами Win32, затем просим egui перерисовать
-    // viewport. Это устраняет чёрный кадр при первом показе после автозапуска.
-    native_show_window();
-    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-    ctx.request_repaint_after(Duration::from_millis(16));
-    ctx.request_repaint_after(Duration::from_millis(120));
+    if SHOW_REQUESTED.swap(true, Ordering::AcqRel) {
+        return;
+    }
     ctx.request_repaint();
+    // Скрытый HWND иногда не получает кадр. Win32 — запасной путь,
+    // только если GUI-поток ещё не обработал запрос на показ.
+    let ctx = ctx.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(200));
+        if SHOW_REQUESTED.load(Ordering::Acquire) && !QUIT.load(Ordering::Relaxed) {
+            native_show_window();
+            ctx.request_repaint();
+        }
+    });
 }
 
 fn make_tray(ctx: &egui::Context) -> Option<TrayIcon> {
@@ -3517,6 +3829,46 @@ fn icon_rgba(n: usize) -> Vec<u8> {
 
 // ───────────────────────────── Автозапуск ─────────────────────────────
 
+fn tray_launch_arg(arg: &std::ffi::OsStr) -> bool {
+    arg == "--autostart" || arg == "--minimized"
+}
+
+fn autostart_command(exe: &std::path::Path) -> String {
+    format!("\"{}\" --autostart", exe.display())
+}
+
+/// Мигрируем только нашу существующую запись для этого exe. Не включаем
+/// отключённый автозапуск и не подменяем путь до другой установленной копии.
+fn migrate_autostart() {
+    use winreg::enums::{KEY_QUERY_VALUE, KEY_SET_VALUE};
+
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let Ok(key) = RegKey::predef(HKEY_CURRENT_USER)
+        .open_subkey_with_flags(RUN_KEY, KEY_QUERY_VALUE | KEY_SET_VALUE)
+    else {
+        return;
+    };
+    let Ok(value) = key.get_value::<String, _>("VoiceMixer") else {
+        return;
+    };
+    if is_legacy_autostart(&value, &exe) {
+        let _ = key.set_value("VoiceMixer", &autostart_command(&exe));
+    }
+}
+
+fn is_legacy_autostart(value: &str, exe: &std::path::Path) -> bool {
+    let value = value.trim();
+    let path = exe.to_string_lossy();
+    [format!("\"{path}\""), path.into_owned()]
+        .iter()
+        .any(|form| {
+            value.eq_ignore_ascii_case(form)
+                || value.eq_ignore_ascii_case(&format!("{form} --minimized"))
+        })
+}
+
 fn autostart_enabled() -> bool {
     RegKey::predef(HKEY_CURRENT_USER)
         .open_subkey(RUN_KEY)
@@ -3528,10 +3880,43 @@ fn set_autostart(on: bool) {
     if let Ok((k, _)) = RegKey::predef(HKEY_CURRENT_USER).create_subkey(RUN_KEY) {
         if on {
             if let Ok(exe) = std::env::current_exe() {
-                let _ = k.set_value("VoiceMixer", &format!("\"{}\" --minimized", exe.display()));
+                let _ = k.set_value("VoiceMixer", &autostart_command(&exe));
             }
         } else {
             let _ = k.delete_value("VoiceMixer");
         }
+    }
+}
+
+#[cfg(test)]
+mod startup_tests {
+    use super::*;
+
+    #[test]
+    fn only_explicit_flags_request_tray_start() {
+        for arg in ["--autostart", "--minimized"] {
+            assert!(tray_launch_arg(std::ffi::OsStr::new(arg)));
+        }
+        for arg in ["--after-update", "--minimized=false", "voice-mixer.exe"] {
+            assert!(!tray_launch_arg(std::ffi::OsStr::new(arg)));
+        }
+    }
+
+    #[test]
+    fn migrates_legacy_entry_only_for_this_executable() {
+        let exe = std::path::Path::new(r"C:\Program Files\Voice Mixer\voice-mixer.exe");
+        let command = autostart_command(exe);
+        assert_eq!(
+            command,
+            r#""C:\Program Files\Voice Mixer\voice-mixer.exe" --autostart"#
+        );
+        let quoted = command.strip_suffix(" --autostart").unwrap();
+        assert!(is_legacy_autostart(quoted, exe));
+        assert!(is_legacy_autostart(&format!("{quoted} --minimized"), exe));
+        assert!(!is_legacy_autostart(&command, exe));
+        assert!(!is_legacy_autostart(
+            r#""D:\other\voice-mixer.exe" --minimized"#,
+            exe
+        ));
     }
 }

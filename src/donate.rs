@@ -130,11 +130,10 @@ impl Data {
         }
     }
 
-    pub fn ui(&self, ui: &mut egui::Ui) {
-        let dim = Color32::from_rgb(150, 150, 170);
+    pub fn ui(&self, ui: &mut egui::Ui, surface: Color32, dim: Color32) {
         if self.loading && self.value.is_none() {
             egui::Frame::none()
-                .fill(Color32::from_rgb(38, 38, 52))
+                .fill(surface)
                 .rounding(12.0)
                 .inner_margin(20.0)
                 .show(ui, |ui| {
@@ -160,7 +159,7 @@ impl Data {
             ui.vertical(|ui| {
                 let gap = 14.0;
                 egui::Frame::none()
-                    .fill(Color32::from_rgb(38, 38, 52))
+                    .fill(surface)
                     .rounding(12.0)
                     .inner_margin(20.0)
                     .show(ui, |ui| {
@@ -196,7 +195,7 @@ impl Data {
                     });
                 ui.add_space(gap);
                 egui::Frame::none()
-                    .fill(Color32::from_rgb(38, 38, 52))
+                    .fill(surface)
                     .rounding(12.0)
                     .inner_margin(20.0)
                     .show(ui, |ui| {
@@ -413,7 +412,7 @@ impl SupportAnimation {
         self.elapsed(now) < Self::FLIGHT + Self::BURST
     }
 
-    pub fn paint(&self, ctx: &egui::Context, now: f64) {
+    pub fn paint(&self, ctx: &egui::Context, now: f64, accent: Color32, accent_light: Color32) {
         let painter = ctx.layer_painter(egui::LayerId::new(
             egui::Order::Foreground,
             egui::Id::new("support_burst"),
@@ -425,7 +424,7 @@ impl SupportAnimation {
                 &painter,
                 self.heart_position(now, center),
                 7.0 + 22.0 * Self::ease(elapsed / Self::FLIGHT),
-                Color32::from_rgb(255, 153, 203),
+                accent_light,
             );
         } else {
             let t = ((elapsed - Self::FLIGHT) / Self::BURST).clamp(0.0, 1.0);
@@ -433,12 +432,8 @@ impl SupportAnimation {
                 let dir = egui::Vec2::angled(i as f32 * 2.399_963);
                 let radius = 45.0 + ((i * 47) % 113) as f32;
                 let pos = center + dir * radius * Self::ease(t) + egui::vec2(0.0, 36.0 * t * t);
-                let color = mix(
-                    Color32::from_rgb(255, 101, 170),
-                    Color32::from_rgb(159, 120, 255),
-                    (i % 7) as f32 / 6.0,
-                )
-                .gamma_multiply((1.0 - t).powi(2));
+                let color = mix(accent, accent_light, (i % 7) as f32 / 6.0)
+                    .gamma_multiply((1.0 - t).powi(2));
                 if i % 4 == 0 {
                     heart(&painter, pos, 4.0 + (i % 3) as f32, color);
                 } else {

@@ -55,7 +55,7 @@ const fn pal_of(
     }
 }
 
-const THEMES: [(&str, Palette); 6] = [
+const THEMES: [(&str, Palette); 8] = [
     (
         "Фиолет",
         pal_of(
@@ -103,12 +103,12 @@ const THEMES: [(&str, Palette); 6] = [
     (
         "Неон",
         pal_of(
-            [14, 12, 20],
-            [24, 18, 34],
-            [58, 36, 80],
-            [230, 60, 200],
-            [255, 140, 235],
-            [160, 140, 175],
+            [12, 23, 25],
+            [19, 35, 38],
+            [38, 62, 65],
+            [55, 216, 193],
+            [151, 245, 224],
+            [153, 184, 181],
         ),
     ),
     (
@@ -120,6 +120,28 @@ const THEMES: [(&str, Palette); 6] = [
             [110, 122, 145],
             [190, 200, 220],
             [150, 150, 150],
+        ),
+    ),
+    (
+        "Янтарь",
+        pal_of(
+            [31, 23, 14],
+            [48, 36, 22],
+            [77, 57, 31],
+            [220, 145, 48],
+            [255, 202, 112],
+            [180, 157, 119],
+        ),
+    ),
+    (
+        "Иней",
+        pal_of(
+            [17, 25, 42],
+            [27, 39, 61],
+            [49, 66, 94],
+            [117, 161, 235],
+            [177, 211, 255],
+            [151, 174, 207],
         ),
     ),
 ];
@@ -444,19 +466,14 @@ fn is_fkey(name: &str) -> bool {
 /// Заметная кнопка «Поддержать» справа от вкладок: градиент, пульсирующее свечение и сердечко.
 fn donate_button(ui: &mut egui::Ui, active: bool) -> egui::Response {
     let t = ui.input(|i| i.time) as f32;
-    let (rect, resp) = ui.allocate_exact_size(vec2(134.0, 30.0), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(vec2(150.0, 34.0), Sense::click());
     let pulse = 0.5 + 0.5 * (t * 2.2).sin();
+    let p = pal();
     let hot = resp.hovered() || active;
     let (a, b) = if hot {
-        (
-            Color32::from_rgb(255, 99, 150),
-            Color32::from_rgb(150, 110, 255),
-        )
+        (p.accent_light, p.accent)
     } else {
-        (
-            Color32::from_rgb(236, 72, 130),
-            Color32::from_rgb(124, 92, 255),
-        )
+        (p.accent, p.accent.linear_multiply(0.72))
     };
     let painter = ui.painter();
     painter.rect_stroke(
@@ -464,7 +481,8 @@ fn donate_button(ui: &mut egui::Ui, active: bool) -> egui::Response {
         11.0,
         Stroke::new(
             1.5_f32,
-            Color32::from_rgba_unmultiplied(255, 120, 170, (50.0 + 110.0 * pulse) as u8),
+            p.accent_light
+                .linear_multiply((0.35 + 0.55 * pulse).clamp(0.0, 1.0)),
         ),
     );
     donate::gradient_rounded(painter, rect, 9.0, a, b);
@@ -573,6 +591,7 @@ struct App {
     preloaded_rate: u32,
     save_at: Option<Instant>,
     mic_sel: usize,
+    mixer_app: usize,
     support_animation: Option<donate::SupportAnimation>,
     tex_loaded: bool,
     tex_donate_qr: Option<egui::TextureHandle>,
@@ -653,6 +672,7 @@ impl App {
             preloaded_rate: 0,
             save_at: None,
             mic_sel: 0,
+            mixer_app: 0,
             support_animation: None,
             tex_loaded: false,
             tex_donate_qr: None,
@@ -796,11 +816,7 @@ impl App {
         } else {
             pal().accent_light
         }))
-        .fill(if capturing {
-            pal().accent
-        } else {
-            Color32::from_rgb(40, 40, 54)
-        });
+        .fill(if capturing { pal().accent } else { pal().card });
         if ui.add(btn).clicked() {
             self.capture = if capturing { None } else { Some(target) };
             self.capture_msg.clear();
@@ -910,6 +926,64 @@ impl App {
     fn ui_mixer(&mut self, ui: &mut egui::Ui) {
         let info = self.shared.info.lock().unwrap().clone();
         let shared = self.shared.clone();
+
+        card(ui, "Студийный пульт", |ui| {
+            ui.columns(4, |cols| {
+                let idx = info
+                    .active_mic_idx
+                    .filter(|&i| i < self.cfg.mics.len())
+                    .or_else(|| self.cfg.mics.iter().position(|m| m.enabled))
+                    .unwrap_or(0);
+                if let Some(mic) = self.cfg.mics.get_mut(idx) {
+                    console_strip(
+                        &mut cols[0],
+                        "Микрофон",
+                        Some((&mut mic.volume, 5.0)),
+                        Some(if mic.muted { 0.0 } else { shared.mic.level() }),
+                    );
+                }
+                let application = egui::ComboBox::from_id_salt("console_app")
+                    .width(85.0)
+                    .truncate()
+                    .selected_text(self.cfg.apps.get(self.mixer_app).map_or(
+                        "Нет приложений",
+                        |a| if a.label.is_empty() { &a.exe } else { &a.label },
+                    ));
+                cols[1].label(RichText::new("Приложения").strong());
+                application.show_ui(&mut cols[1], |ui| {
+                    for (i, a) in self.cfg.apps.iter().enumerate() {
+                        ui.selectable_value(
+                            &mut self.mixer_app,
+                            i,
+                            if a.label.is_empty() { &a.exe } else { &a.label },
+                        );
+                    }
+                });
+                if let Some(a) = self.cfg.apps.get_mut(self.mixer_app) {
+                    let level = shared
+                        .apps
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .find(|(exe, _)| exe.eq_ignore_ascii_case(&a.exe))
+                        .map_or(0.0, |(_, s)| s.level());
+                    console_strip(
+                        &mut cols[1],
+                        "",
+                        Some((&mut a.volume, 5.0)),
+                        Some(if a.enabled { level } else { 0.0 }),
+                    );
+                }
+                console_strip(
+                    &mut cols[2],
+                    "Soundpad",
+                    Some((&mut self.cfg.pad_volume, 3.0)),
+                    None,
+                );
+                console_strip(&mut cols[3], "Общий микс", None, Some(shared.out_level()));
+            });
+            ui.label(RichText::new("100% — исходная громкость. Индикаторы показывают уровень сигнала отдельно от усиления.").small().color(pal().dim));
+        });
 
         // ── Итоговый уровень ──
         card(ui, "Итоговый уровень", |ui| {
@@ -1107,20 +1181,7 @@ impl App {
                         .color(pal().dim),
                 );
             });
-            ui.horizontal(|ui| {
-                ui.label("Общая громкость");
-                ui.add(
-                    egui::Slider::new(&mut self.cfg.pad_volume, 0.0..=3.0)
-                        .custom_formatter(|v, _| format!("{:.0}%", v * 100.0))
-                        .custom_parser(|s| {
-                            s.trim()
-                                .trim_end_matches('%')
-                                .parse::<f64>()
-                                .ok()
-                                .map(|x| x / 100.0)
-                        }),
-                );
-            });
+            pct_row(ui, "Общая громкость", &mut self.cfg.pad_volume, 0.0..=3.0);
             if self.capture.is_some() {
                 ui.horizontal(|ui| {
                     ui.label(
@@ -1357,14 +1418,14 @@ impl App {
         let progress = self.pad_playing.get(&path).copied();
         let playing = progress.is_some();
         let capturing = self.capture == Some(Target::Sound(i));
-        let (rect, resp) = ui.allocate_exact_size(vec2(w, 60.0), Sense::click());
+        let (rect, resp) = ui.allocate_exact_size(vec2(w, 74.0), Sense::click());
         let p = pal();
         let fill = if playing {
             p.accent.linear_multiply(0.35)
         } else if resp.hovered() {
-            Color32::from_rgb(50, 50, 68)
+            pal().border
         } else {
-            Color32::from_rgb(38, 38, 52)
+            pal().card
         };
         let border = if capturing {
             YELLOW
@@ -1393,7 +1454,7 @@ impl App {
                 (key.clone(), p.accent_light)
             };
             clip.text(
-                rect.left_bottom() + vec2(10.0, -7.0),
+                rect.left_bottom() + vec2(10.0, -24.0),
                 egui::Align2::LEFT_BOTTOM,
                 sub,
                 egui::FontId::proportional(12.0),
@@ -1401,7 +1462,7 @@ impl App {
             );
             if !group.is_empty() {
                 clip.text(
-                    rect.right_bottom() + vec2(-8.0, -7.0),
+                    rect.right_bottom() + vec2(-8.0, -24.0),
                     egui::Align2::RIGHT_BOTTOM,
                     &group,
                     egui::FontId::proportional(11.0),
@@ -1409,37 +1470,31 @@ impl App {
                 );
             }
         }
+        ui.painter().text(
+            rect.left_bottom() + vec2(10.0, -5.0),
+            egui::Align2::LEFT_BOTTOM,
+            if playing { "Стоп" } else { "Играть" },
+            egui::FontId::proportional(12.0),
+            p.accent_light,
+        );
         let resp = resp.on_hover_text(format!("{path}\nПравый клик — настройки звука"));
-        let mut toggle = resp.clicked();
+        let toggle = resp.clicked();
         resp.context_menu(|ui| self.sound_menu(ui, i));
         ui.add(
             egui::ProgressBar::new(progress.unwrap_or(0.0))
                 .desired_width(w)
                 .desired_height(7.0),
         );
-        ui.horizontal_wrapped(|ui| {
-            let action = if playing { "Стоп" } else { "Играть" };
-            toggle |= ui.button(action).clicked();
-            ui.spacing_mut().slider_width = (w * 0.32).min(108.0);
-            let volume = &mut self.cfg.sounds[i].volume;
-            if ui
-                .add(
-                    egui::Slider::new(volume, 0.0..=3.0)
-                        .custom_formatter(|v, _| format!("{:.0}%", v * 100.0))
-                        .custom_parser(|s| {
-                            s.trim()
-                                .trim_end_matches('%')
-                                .parse::<f64>()
-                                .ok()
-                                .map(|x| x / 100.0)
-                        }),
-                )
-                .on_hover_text("Громкость звука")
-                .changed()
-            {
-                self.shared.pad.set_playing_volume(&path, *volume);
-            }
-        });
+        if pct_row(
+            ui,
+            "Громкость клипа",
+            &mut self.cfg.sounds[i].volume,
+            0.0..=3.0,
+        ) {
+            self.shared
+                .pad
+                .set_playing_volume(&path, self.cfg.sounds[i].volume);
+        }
         if toggle {
             if playing {
                 self.shared.pad.stop(&path);
@@ -1664,18 +1719,14 @@ impl App {
                     let text_col = if is_sel {
                         Color32::WHITE
                     } else if enabled {
-                        Color32::from_rgb(210, 210, 225)
+                        Color32::LIGHT_GRAY
                     } else {
                         pal().dim
                     };
                     let btn = egui::Button::new(
                         RichText::new(format!("{}. {}", i + 1, title)).color(text_col),
                     )
-                    .fill(if is_sel {
-                        pal().accent
-                    } else {
-                        Color32::from_rgb(38, 38, 52)
-                    })
+                    .fill(if is_sel { pal().accent } else { pal().card })
                     .rounding(8.0);
                     ui.horizontal(|ui| {
                         dot(ui, col, filled);
@@ -2008,7 +2059,8 @@ impl App {
         let now = ui.input(|i| i.time);
         let reveal = match &self.support_animation {
             Some(animation) if animation.active(now) => {
-                animation.paint(&ctx, now);
+                let p = pal();
+                animation.paint(&ctx, now, p.accent, p.accent_light);
                 animation.reveal(now)
             }
             _ => {
@@ -2028,8 +2080,8 @@ impl App {
                 ui.label(RichText::new("Поддержать Voice Mixer").size(24.0).strong().color(Color32::WHITE));
                 ui.label("Voice Mixer бесплатный и с открытым исходным кодом. Донаты помогают развивать программу.");
                 let rect = ui.min_rect().expand(16.0);
-                donate::gradient_at(ui.painter(), background, rect, 14.0,
-                    Color32::from_rgb(155, 38, 92), Color32::from_rgb(85, 57, 175));
+                let p = pal();
+                donate::gradient_at(ui.painter(), background, rect, 14.0, p.accent, p.accent_light);
             });
             ui.add_space(10.0);
             responsive_pair(ui, |ui, left| {
@@ -2046,13 +2098,13 @@ impl App {
                         }
                         ui.label("Отсканируйте QR-код или откройте страницу доната. Voice Mixer не обрабатывает и не хранит платёжные данные.");
                         if ui.add(egui::Button::new(RichText::new("Поддержать на DonateX").strong().color(Color32::WHITE))
-                            .fill(Color32::from_rgb(173, 47, 105)).min_size(vec2(0.0, 34.0))).clicked()
+                            .fill(pal().accent).min_size(vec2(0.0, 34.0))).clicked()
                         {
                             open(donate::DONATE_URL);
                         }
                     });
                 } else {
-                    self.donate.ui(ui);
+                    self.donate.ui(ui, pal().card, pal().dim);
                     ui.horizontal_wrapped(|ui| {
                         if ui.button("Обновить данные").clicked() {
                             self.donate.refresh();
@@ -2063,12 +2115,13 @@ impl App {
                     ui.add_space(10.0);
                 }
             });
+            let p = pal();
             egui::Frame::none()
-                .fill(Color32::from_rgb(38, 28, 56))
-                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(112, 75, 160)))
+                .fill(p.card)
+                .stroke(Stroke::new(1.0_f32, p.accent))
                 .rounding(14.0).inner_margin(16.0).show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    ui.label(RichText::new("Мы в сети").size(20.0).strong().color(Color32::from_rgb(245, 182, 224)));
+                    ui.label(RichText::new("Мы в сети").size(20.0).strong().color(p.accent_light));
                     for (i, platform) in donate::PLATFORMS.iter().enumerate() {
                         ui.horizontal_wrapped(|ui| {
                             if let Some(Some(tex)) = self.tex_platforms.get(i) {
@@ -2176,9 +2229,9 @@ impl App {
                             pal().accent.linear_multiply(0.45)
                         }
                     } else if resp.hovered() {
-                        Color32::from_rgb(50, 50, 68)
+                        pal().border
                     } else {
-                        Color32::from_rgb(38, 38, 52)
+                        pal().card
                     };
                     ui.painter().rect_filled(rect, 10.0, fill);
                     ui.painter().rect_stroke(
@@ -2597,20 +2650,12 @@ impl App {
                             }
                         });
                 });
-                ui.horizontal(|ui| {
-                    ui.label("Громкость");
-                    ui.add(
-                        egui::Slider::new(&mut self.cfg.monitor_volume, 0.0..=5.0)
-                            .custom_formatter(|v, _| format!("{:.0}%", v * 100.0))
-                            .custom_parser(|s| {
-                                s.trim()
-                                    .trim_end_matches('%')
-                                    .parse::<f64>()
-                                    .ok()
-                                    .map(|x| x / 100.0)
-                            }),
-                    );
-                });
+                pct_row(
+                    ui,
+                    "Громкость прослушивания",
+                    &mut self.cfg.monitor_volume,
+                    0.0..=5.0,
+                );
                 if !info.monitor_status.is_empty() {
                     ui.label(RichText::new(&info.monitor_status).small().color(pal().dim));
                 }
@@ -2643,18 +2688,11 @@ impl App {
                     .small()
                     .color(pal().dim),
             );
-                    fitted_slider(
+                    pct_row(
                         ui,
                         "Громкость новых звуков",
-                        egui::Slider::new(&mut self.cfg.pad_default_volume, 0.0..=3.0)
-                            .custom_formatter(|v, _| format!("{:.0}%", v * 100.0))
-                            .custom_parser(|s| {
-                                s.trim()
-                                    .trim_end_matches('%')
-                                    .parse::<f64>()
-                                    .ok()
-                                    .map(|x| x / 100.0)
-                            }),
+                        &mut self.cfg.pad_default_volume,
+                        0.0..=3.0,
                     );
                 });
             } else {
@@ -3132,7 +3170,7 @@ fn card(ui: &mut egui::Ui, title: &str, add: impl FnOnce(&mut egui::Ui)) {
 fn vad_bar(ui: &mut egui::Ui, v: f32, thr: f32, width: f32) {
     let (rect, _) = ui.allocate_exact_size(vec2(width.max(20.0), 8.0), Sense::hover());
     let p = ui.painter();
-    p.rect_filled(rect, 4.0, Color32::from_rgb(38, 38, 50));
+    p.rect_filled(rect, 4.0, pal().border);
     let mut fill = rect;
     fill.set_width(rect.width() * v.clamp(0.0, 1.0));
     p.rect_filled(fill, 4.0, if v >= thr { GREEN } else { pal().dim });
@@ -3149,7 +3187,7 @@ fn vad_bar(ui: &mut egui::Ui, v: f32, thr: f32, width: f32) {
 fn meter(ui: &mut egui::Ui, level: f32, width: f32) {
     let (rect, _) = ui.allocate_exact_size(vec2(width.max(20.0), 8.0), Sense::hover());
     let p = ui.painter();
-    p.rect_filled(rect, 4.0, Color32::from_rgb(38, 38, 50));
+    p.rect_filled(rect, 4.0, pal().border);
     let l = level.clamp(0.0, 1.0).sqrt();
     let mut fill = rect;
     fill.set_width(rect.width() * l);
@@ -3190,28 +3228,94 @@ fn slider_row(
 fn fitted_slider(ui: &mut egui::Ui, label: &str, slider: egui::Slider<'_>) {
     ui.label(label);
     ui.scope(|ui| {
-        // Slider adds a separate editable value after the rail.
+        // Slider's value editor accepts direct numeric input, including 300% and 500% ranges.
         let width = ui.available_width();
         ui.spacing_mut().slider_width = (width - 110.0).clamp(1.0, 320.0);
-        ui.add(slider);
+        ui.add(slider.show_value(true));
     });
 }
 
-/// Строка с ползунком в процентах.
-fn pct_row(ui: &mut egui::Ui, label: &str, v: &mut f32, range: std::ops::RangeInclusive<f32>) {
-    fitted_slider(
-        ui,
-        label,
-        egui::Slider::new(v, range)
-            .custom_formatter(|x, _| format!("{:.0}%", x * 100.0))
-            .custom_parser(|s| {
-                s.trim()
-                    .trim_end_matches('%')
-                    .parse::<f64>()
-                    .ok()
-                    .map(|x| x / 100.0)
-            }),
-    );
+fn percent_editor(
+    ui: &mut egui::Ui,
+    value: &mut f32,
+    range: std::ops::RangeInclusive<f32>,
+) -> bool {
+    let mut percent = f64::from(*value) * 100.0;
+    let response = ui
+        .add(
+            egui::DragValue::new(&mut percent)
+                .range(f64::from(*range.start()) * 100.0..=f64::from(*range.end()) * 100.0)
+                .suffix("%")
+                .speed(1.0)
+                .max_decimals(1)
+                .update_while_editing(false),
+        )
+        .on_hover_text("Нажмите на число, чтобы ввести процент с клавиатуры");
+    if response.changed() {
+        *value = (percent / 100.0) as f32;
+    }
+    response.changed()
+}
+
+fn console_strip(
+    ui: &mut egui::Ui,
+    title: &str,
+    gain: Option<(&mut f32, f32)>,
+    level: Option<f32>,
+) {
+    if !title.is_empty() {
+        ui.label(RichText::new(title).strong());
+    }
+    let mut gain = gain;
+    ui.horizontal_top(|ui| {
+        if let Some((value, max)) = gain.as_mut() {
+            ui.vertical(|ui| {
+                ui.label(RichText::new(format!("{:.0}%", *max * 100.0)).small());
+                ui.spacing_mut().slider_width = 100.0;
+                ui.add(
+                    egui::Slider::new(*value, 0.0..=*max)
+                        .vertical()
+                        .show_value(false),
+                );
+                ui.label(RichText::new("0%").small());
+            });
+        }
+        if let Some(level) = level {
+            let (rect, response) = ui.allocate_exact_size(vec2(16.0, 122.0), Sense::hover());
+            let p = pal();
+            for segment in 0..16 {
+                let y = rect.bottom() - (segment + 1) as f32 * 7.5;
+                let r = egui::Rect::from_min_size(egui::pos2(rect.left(), y), vec2(16.0, 5.5));
+                let lit = level.clamp(0.0, 1.0).sqrt() * 16.0 > segment as f32;
+                ui.painter()
+                    .rect_filled(r, 1.5, if lit { p.accent_light } else { p.border });
+            }
+            response.on_hover_text("Уровень сигнала");
+        }
+    });
+    if let Some((value, max)) = gain {
+        percent_editor(ui, value, 0.0..=max);
+    } else {
+        ui.label(RichText::new("Виртуальный выход").small().color(pal().dim));
+    }
+}
+
+/// Ползунок и отдельное поле точного ввода процентов.
+fn pct_row(
+    ui: &mut egui::Ui,
+    label: &str,
+    v: &mut f32,
+    range: std::ops::RangeInclusive<f32>,
+) -> bool {
+    ui.label(label);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().slider_width = (ui.available_width() - 104.0).clamp(16.0, 280.0);
+        let changed = ui
+            .add(egui::Slider::new(v, range.clone()).show_value(false))
+            .changed();
+        percent_editor(ui, v, range) || changed
+    })
+    .inner
 }
 
 /// Маленький цветной кружок статуса.
@@ -3360,9 +3464,9 @@ fn mute_button(ui: &mut egui::Ui, muted: bool, mic: bool) -> bool {
 fn icon_btn(ui: &mut egui::Ui, ic: Ic) -> bool {
     let (rect, resp) = ui.allocate_exact_size(vec2(28.0, 22.0), Sense::click());
     let bg = if resp.hovered() {
-        Color32::from_rgb(56, 56, 76)
+        pal().border
     } else {
-        Color32::from_rgb(40, 40, 54)
+        pal().card
     };
     let p = ui.painter();
     p.rect_filled(rect, 6.0, bg);
@@ -3370,7 +3474,7 @@ fn icon_btn(ui: &mut egui::Ui, ic: Ic) -> bool {
     let col = if matches!(ic, Ic::Close) && resp.hovered() {
         RED
     } else {
-        Color32::from_rgb(210, 210, 225)
+        Color32::LIGHT_GRAY
     };
     let st = Stroke::new(1.6_f32, col);
     match ic {
@@ -3423,10 +3527,10 @@ fn apply_style(ctx: &egui::Context) {
     let mut v = egui::Visuals::dark();
     v.panel_fill = pal().bg;
     v.window_fill = pal().card;
-    v.extreme_bg_color = Color32::from_rgb(12, 12, 16);
+    v.extreme_bg_color = pal().bg;
     v.selection.bg_fill = pal().accent;
-    let base = Color32::from_rgb(40, 40, 54);
-    let hover = Color32::from_rgb(56, 56, 76);
+    let base = pal().card;
+    let hover = pal().border;
     v.widgets.inactive.bg_fill = base;
     v.widgets.inactive.weak_bg_fill = base;
     v.widgets.hovered.bg_fill = hover;
@@ -3916,6 +4020,16 @@ mod layout_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn themes_include_eight_distinct_palette_choices() {
+        assert_eq!(THEMES.len(), 8);
+        assert_eq!(THEMES[0].0, "Фиолет");
+        assert_eq!(THEMES[6].0, "Янтарь");
+        assert_eq!(THEMES[7].0, "Иней");
+        assert_ne!(THEMES[0].1.accent, THEMES[1].1.accent);
+        assert_ne!(THEMES[0].1.accent, THEMES[6].1.accent);
     }
 
     #[test]

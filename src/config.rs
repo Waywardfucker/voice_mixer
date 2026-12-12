@@ -545,6 +545,7 @@ pub struct Config {
     pub monitor_volume: f32,
     /// Название темы оформления
     pub theme: String,
+    pub interface_font: String,
     /// Общая громкость Soundpad
     pub pad_volume: f32,
     /// Новый звук останавливает предыдущий (по умолчанию для всех звуков)
@@ -593,6 +594,7 @@ impl Default for Config {
             monitor_device: String::new(),
             monitor_volume: 0.7,
             theme: "Фиолет".into(),
+            interface_font: String::new(),
             pad_volume: 1.0,
             pad_exclusive: false,
             pad_allow_bare: false,

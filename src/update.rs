@@ -148,12 +148,12 @@ impl Updater {
     }
 
     /// Проверка в отдельном потоке (кнопка «Проверить сейчас»).
-    pub fn check(self: &Arc<Self>, ctx: egui::Context) {
+    pub fn check(self: &Arc<Self>, ctx: egui::Context, auto: bool) {
         if self.begin_check().is_none() {
             return;
         }
         let me = Arc::clone(self);
-        self.spawn(&ctx, move |ctx| me.run_check(ctx, false, None));
+        self.spawn(&ctx, move |ctx| me.run_check(ctx, auto, None));
     }
 
     /// Установка релиза, который всё ещё находится в состоянии `Available`.
@@ -185,7 +185,18 @@ impl Updater {
     }
 
     fn run_check(&self, ctx: &egui::Context, auto: bool, previous: Option<State>) {
-        match fetch_latest() {
+        self.finish_check(ctx, auto, previous, fetch_latest(), Self::run_install);
+    }
+
+    fn finish_check(
+        &self,
+        ctx: &egui::Context,
+        auto: bool,
+        previous: Option<State>,
+        result: Result<Option<Release>, String>,
+        install: impl FnOnce(&Self, &egui::Context, Release),
+    ) {
+        match result {
             Ok(Some(rel)) if auto => {
                 // Не публикуем промежуточное `Available`: операция всё ещё занята.
                 self.set(
@@ -198,7 +209,7 @@ impl Updater {
                     ),
                     ctx,
                 );
-                self.run_install(ctx, rel);
+                install(self, ctx, rel);
             }
             Ok(Some(rel)) => self.set(State::Available(rel), ctx),
             Ok(None) => self.set(State::UpToDate, ctx),
@@ -809,6 +820,31 @@ mod tests {
                 size: 2_000_000,
                 digest: Some(format!("sha256:{}", HASH.to_ascii_uppercase())),
             }],
+        }
+    }
+
+    #[test]
+    fn manual_check_starts_download_only_in_auto_mode() {
+        let release = select_release(gh_release(), "1.2.9", |_| unreachable!())
+            .unwrap()
+            .unwrap();
+        for auto in [false, true] {
+            let updater = Updater::new();
+            let ctx = egui::Context::default();
+            assert!(updater.begin_check().is_some());
+            let mut started = false;
+            updater.finish_check(&ctx, auto, None, Ok(Some(release.clone())), |updater, _, candidate| {
+                started = true;
+                assert!(candidate == release);
+                assert!(matches!(updater.get(), State::Downloading { progress, .. } if progress.downloaded == 0 && progress.total == release.size));
+                assert!(updater.begin_check().is_none());
+            });
+            assert_eq!(started, auto);
+            if !auto {
+                assert!(
+                    matches!(updater.get(), State::Available(candidate) if candidate == release)
+                );
+            }
         }
     }
 

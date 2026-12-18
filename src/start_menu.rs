@@ -263,7 +263,8 @@ struct Com<V> {
 
 impl<V> Com<V> {
     fn vtable(&self) -> &V {
-        // COM returns an interface pointer whose first word points to its vtable.
+        // SAFETY: constructors accept only successful, non-null COM interfaces,
+        // which keep their vtable alive while this reference is held.
         unsafe { &**self.ptr.as_ptr().cast::<*const V>() }
     }
 
@@ -279,12 +280,14 @@ impl<V> Com<V> {
     }
 
     fn unknown(&self) -> &UnknownVtable {
+        // SAFETY: the COM interface pointer is owned until Release in Drop.
         unsafe { &**self.ptr.as_ptr().cast::<*const UnknownVtable>() }
     }
 }
 
 impl<V> Drop for Com<V> {
     fn drop(&mut self) {
+        // SAFETY: this object owns the COM reference released by this call.
         unsafe { (self.unknown().release)(self.ptr.as_ptr()) };
     }
 }

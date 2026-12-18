@@ -60,12 +60,12 @@ const THEMES: [(&str, Palette); 8] = [
     (
         "Фиолет",
         pal_of(
-            [17, 17, 23],
-            [26, 26, 36],
-            [44, 44, 60],
+            [18, 22, 29],
+            [27, 33, 42],
+            [46, 55, 68],
             [124, 92, 255],
-            [170, 150, 255],
-            [140, 140, 160],
+            [177, 162, 255],
+            [145, 158, 174],
         ),
     ),
     (
@@ -165,6 +165,7 @@ fn set_theme(name: &str) {
 const GREEN: Color32 = Color32::from_rgb(70, 200, 120);
 const YELLOW: Color32 = Color32::from_rgb(230, 190, 60);
 const RED: Color32 = Color32::from_rgb(230, 80, 90);
+const SIGNAL: Color32 = Color32::from_rgb(93, 218, 190);
 
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const PRESETS: [(&str, &str); 6] = [
@@ -177,7 +178,12 @@ const PRESETS: [(&str, &str); 6] = [
 ];
 
 fn main() -> eframe::Result<()> {
-    let start_in_tray = std::env::args_os().skip(1).any(|arg| tray_launch_arg(&arg));
+    #[cfg(windows)]
+    let startup_hidden = start_menu::launch_hidden();
+    #[cfg(not(windows))]
+    let startup_hidden = false;
+    let start_in_tray =
+        startup_hidden || std::env::args_os().skip(1).any(|arg| tray_launch_arg(&arg));
     let after_update = std::env::args_os()
         .skip(1)
         .any(|arg| arg == "--after-update");
@@ -198,8 +204,7 @@ fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Voice Mixer")
-            // Больше места для строки вкладок; длинные панели прокручиваются.
-            .with_inner_size([1040.0, 800.0])
+            .with_inner_size([1380.0, 900.0])
             .with_min_inner_size([760.0, 560.0])
             .with_icon(egui::IconData {
                 rgba: icon_rgba(128),
@@ -462,6 +467,68 @@ fn key_name(k: egui::Key) -> Option<String> {
 
 fn is_fkey(name: &str) -> bool {
     name.len() > 1 && name.starts_with('F') && name[1..].chars().all(|c| c.is_ascii_digit())
+}
+
+fn navigation_items() -> [(Tab, &'static str); 6] {
+    [
+        (Tab::Mixer, "Микшер"),
+        (Tab::Mic, "Микрофон"),
+        (Tab::Voices, "Голоса"),
+        (Tab::Pad, "Soundpad"),
+        (Tab::Binds, "Бинды"),
+        (Tab::Settings, "Настройки"),
+    ]
+}
+
+fn tab_title(tab: Tab) -> &'static str {
+    match tab {
+        Tab::Mixer => "Микшер",
+        Tab::Mic => "Микрофон",
+        Tab::Voices => "Голоса",
+        Tab::Pad => "Soundpad",
+        Tab::Binds => "Бинды",
+        Tab::Settings => "Настройки",
+        Tab::Donate => "Поддержать",
+    }
+}
+
+fn nav_button(
+    ui: &mut egui::Ui,
+    tab: Tab,
+    label: &str,
+    active: bool,
+    width: f32,
+    height: f32,
+) -> egui::Response {
+    let text_color = if active { Color32::WHITE } else { pal().dim };
+    let fill = if active {
+        donate::mix(pal().card, pal().accent, 0.27)
+    } else {
+        pal().card
+    };
+    let response = ui.add_sized(
+        [width, height],
+        egui::Button::new(
+            RichText::new(format!("    {label}"))
+                .size(15.0)
+                .strong()
+                .color(text_color),
+        )
+        .fill(fill)
+        .stroke(if active {
+            Stroke::new(1.0_f32, donate::mix(pal().accent, pal().card, 0.35))
+        } else {
+            Stroke::NONE
+        })
+        .rounding(8.0),
+    );
+    let center = response.rect.left_center() + vec2(20.0, 0.0);
+    if tab == Tab::Donate {
+        donate::heart(ui.painter(), center, 6.0, text_color);
+    } else {
+        nav_icon(ui.painter(), center, tab, text_color);
+    }
+    response
 }
 
 /// Заметная кнопка «Поддержать» справа от вкладок: градиент, пульсирующее свечение и сердечко.
@@ -847,11 +914,26 @@ impl App {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui) {
-        let info = self.shared.info.lock().unwrap().clone();
+        self.ui_header(ui, true);
+        self.ui_update_banner(ui);
+        self.ui_navigation_row(ui);
+        self.ui_page(ui);
+    }
 
-        // ── Шапка ──
+    fn ui_header(&mut self, ui: &mut egui::Ui, compact: bool) {
+        let info = self.shared.info.lock().unwrap().clone();
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Voice Mixer").size(26.0).strong());
+            ui.vertical(|ui| {
+                let title = if compact {
+                    "Voice Mixer"
+                } else {
+                    tab_title(self.tab)
+                };
+                ui.label(RichText::new(title).size(25.0).strong());
+                if info.out_status != "Остановлено" {
+                    ui.label(RichText::new(&info.out_status).small().color(pal().dim));
+                }
+            });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let (txt, col) = if self.cfg.running {
                     ("Остановить", RED)
@@ -861,63 +943,90 @@ impl App {
                 let btn = egui::Button::new(RichText::new(txt).strong().color(Color32::WHITE))
                     .fill(col)
                     .rounding(8.0)
-                    .min_size(vec2(120.0, 34.0));
+                    .min_size(vec2(120.0, 36.0));
                 if ui.add(btn).clicked() {
                     self.cfg.running = !self.cfg.running;
                 }
-                let (st, c) = if self.cfg.running {
-                    ("Работает", GREEN)
+                let (status, color) = if self.cfg.running {
+                    ("В эфире", GREEN)
                 } else {
                     ("Остановлено", pal().dim)
                 };
-                status_dot(ui, c, st, true);
+                status_dot(ui, color, status, true);
             });
         });
-        ui.label(RichText::new(&info.out_status).small().color(pal().dim));
-        ui.add_space(10.0);
+        ui.add_space(14.0);
+    }
 
-        self.ui_update_banner(ui);
-
-        // Вкладки переносятся на следующую строку при узком окне или высоком DPI.
+    fn ui_navigation_row(&mut self, ui: &mut egui::Ui) {
         ui.horizontal_wrapped(|ui| {
-            for (t, label) in [
-                (Tab::Mixer, "Микшер"),
-                (Tab::Mic, "Микрофон"),
-                (Tab::Voices, "Голоса"),
-                (Tab::Pad, "Soundpad"),
-                (Tab::Binds, "Бинды"),
-                (Tab::Settings, "Настройки"),
-            ] {
-                let sel = self.tab == t;
-                let txt = RichText::new(format!("     {label}"))
-                    .size(16.0)
-                    .strong()
-                    .color(if sel { Color32::WHITE } else { pal().dim });
-                let btn = egui::Button::new(txt)
-                    .fill(if sel { pal().accent } else { pal().card })
-                    .rounding(8.0)
-                    .min_size(vec2(76.0, 30.0));
-                let response = ui.add(btn);
-                nav_icon(
-                    ui.painter(),
-                    response.rect.left_center() + vec2(20.0, 0.0),
-                    t,
-                    if sel { Color32::WHITE } else { pal().dim },
-                );
+            for (tab, label) in navigation_items() {
+                let response = nav_button(ui, tab, label, self.tab == tab, 108.0, 38.0);
                 if response.clicked() {
-                    self.tab = t;
+                    self.tab = tab;
                 }
             }
-            let response = donate_button(ui, self.tab == Tab::Donate);
-            if response.clicked() {
-                self.support_animation = Some(donate::SupportAnimation::new(
-                    response.rect.left_center() + vec2(19.0, 0.0),
-                    ui.input(|i| i.time),
-                ));
-                self.tab = Tab::Donate;
-            }
+            self.handle_support_button(ui);
         });
         ui.add_space(10.0);
+    }
+
+    fn ui_navigation(&mut self, ui: &mut egui::Ui) {
+        ui.vertical(|ui| {
+            ui.horizontal(|ui| {
+                let (rect, _) = ui.allocate_exact_size(vec2(34.0, 34.0), Sense::hover());
+                let painter = ui.painter();
+                painter.rect_filled(rect, 9.0, pal().accent);
+                for (index, height) in [10.0, 18.0, 13.0].into_iter().enumerate() {
+                    let x = rect.left() + 9.0 + index as f32 * 8.0;
+                    painter.line_segment(
+                        [
+                            egui::pos2(x, rect.center().y - height * 0.5),
+                            egui::pos2(x, rect.center().y + height * 0.5),
+                        ],
+                        Stroke::new(2.0_f32, Color32::WHITE),
+                    );
+                }
+                ui.vertical(|ui| {
+                    ui.label(RichText::new("Voice Mixer").size(18.0).strong());
+                    ui.label(RichText::new("Аудиопульт").small().color(pal().dim));
+                });
+            });
+            ui.add_space(28.0);
+            for (tab, label) in navigation_items() {
+                let response =
+                    nav_button(ui, tab, label, self.tab == tab, ui.available_width(), 42.0);
+                if response.clicked() {
+                    self.tab = tab;
+                }
+                ui.add_space(4.0);
+            }
+            ui.add_space(8.0);
+            self.handle_support_button(ui);
+            ui.add_space(16.0);
+            ui.separator();
+            ui.label(RichText::new("Выход").size(11.0).strong().color(pal().dim));
+            let output = if self.cfg.output.is_empty() {
+                "Не выбран"
+            } else {
+                self.cfg.output.as_str()
+            };
+            ui.label(RichText::new(output).small().color(pal().accent_light));
+        });
+    }
+
+    fn handle_support_button(&mut self, ui: &mut egui::Ui) {
+        let response = donate_button(ui, self.tab == Tab::Donate);
+        if response.clicked() {
+            self.support_animation = Some(donate::SupportAnimation::new(
+                response.rect.left_center() + vec2(19.0, 0.0),
+                ui.input(|i| i.time),
+            ));
+            self.tab = Tab::Donate;
+        }
+    }
+
+    fn ui_page(&mut self, ui: &mut egui::Ui) {
         if self.tab != Tab::Donate {
             self.support_animation = None;
         }
@@ -3079,11 +3188,28 @@ impl eframe::App for App {
         self.donate.poll(ctx);
         // Пока окно в трее, не строим интерфейс.
         if visible {
+            let sidebar = ctx.screen_rect().width() >= 1080.0;
+            if sidebar {
+                egui::SidePanel::left("primary_navigation")
+                    .exact_width(202.0)
+                    .resizable(false)
+                    .frame(
+                        egui::Frame::none()
+                            .fill(pal().card)
+                            .inner_margin(egui::Margin::symmetric(16.0, 20.0)),
+                    )
+                    .show(ctx, |ui| self.ui_navigation(ui));
+            }
+            let page_margin = if sidebar { 22.0 } else { 16.0 };
             egui::CentralPanel::default()
-                .frame(egui::Frame::none().fill(pal().bg).inner_margin(16.0))
+                .frame(
+                    egui::Frame::none()
+                        .fill(pal().bg)
+                        .inner_margin(egui::Margin::symmetric(page_margin, page_margin)),
+                )
                 .show(ctx, |ui| {
                     egui::ScrollArea::vertical().show(ui, |ui| {
-                        let inset = ((ui.available_width() - 1320.0) * 0.5).max(0.0);
+                        let inset = ((ui.available_width() - 1780.0) * 0.5).max(0.0);
                         egui::Frame::none()
                             .inner_margin(egui::Margin {
                                 left: inset,
@@ -3091,7 +3217,15 @@ impl eframe::App for App {
                                 top: 0.0,
                                 bottom: 0.0,
                             })
-                            .show(ui, |ui| self.ui(ui));
+                            .show(ui, |ui| {
+                                if sidebar {
+                                    self.ui_header(ui, false);
+                                    self.ui_update_banner(ui);
+                                    self.ui_page(ui);
+                                } else {
+                                    self.ui(ui);
+                                }
+                            });
                     });
                 });
         }
@@ -3185,9 +3319,9 @@ fn responsive_pair_with_min(
 }
 
 fn card(ui: &mut egui::Ui, title: &str, add: impl FnOnce(&mut egui::Ui)) {
-    let r = egui::Frame::none()
+    egui::Frame::none()
         .fill(pal().card)
-        .rounding(12.0)
+        .rounding(10.0)
         .stroke(Stroke::new(1.0_f32, pal().border))
         .inner_margin(egui::Margin {
             left: 18.0,
@@ -3199,23 +3333,13 @@ fn card(ui: &mut egui::Ui, title: &str, add: impl FnOnce(&mut egui::Ui)) {
             ui.set_width(ui.available_width());
             ui.label(
                 RichText::new(title)
-                    .size(15.0)
+                    .size(16.0)
                     .strong()
                     .color(pal().accent_light),
             );
-            ui.add_space(6.0);
+            ui.add_space(9.0);
             add(ui);
         });
-    // акцентная полоска слева от заголовка
-    let rc = r.response.rect;
-    ui.painter().rect_filled(
-        egui::Rect::from_min_size(
-            egui::pos2(rc.left() + 7.0, rc.top() + 14.0),
-            vec2(3.0, 18.0),
-        ),
-        2.0,
-        pal().accent,
-    );
     ui.add_space(10.0);
 }
 
@@ -3360,7 +3484,7 @@ fn console_strip(
                     );
                     let lit = level.clamp(0.0, 1.0).sqrt() * 16.0 > segment as f32;
                     ui.painter()
-                        .rect_filled(r, 1.5, if lit { p.accent_light } else { p.border });
+                        .rect_filled(r, 1.5, if lit { SIGNAL } else { p.border });
                 }
                 response.on_hover_text("Уровень сигнала");
                 ui.allocate_exact_size(
@@ -3621,8 +3745,8 @@ fn apply_style(ctx: &egui::Context) {
     v.extreme_bg_color = pal().bg;
     v.selection.bg_fill = pal().accent;
     let base = pal().card;
-    let hover = pal().border;
-    v.widgets.inactive.bg_fill = donate::mix(base, pal().accent_light, 0.38);
+    let hover = donate::mix(base, pal().accent, 0.18);
+    v.widgets.inactive.bg_fill = base;
     v.slider_trailing_fill = true;
     v.widgets.inactive.weak_bg_fill = base;
     v.widgets.hovered.bg_fill = hover;
@@ -3635,7 +3759,7 @@ fn apply_style(ctx: &egui::Context) {
         &mut v.widgets.hovered,
         &mut v.widgets.active,
     ] {
-        w.rounding = Rounding::same(8.0);
+        w.rounding = Rounding::same(7.0);
     }
     ctx.set_visuals(v);
     ctx.style_mut(|s| {
@@ -4020,6 +4144,10 @@ fn migrate_autostart() -> std::io::Result<()> {
     if legacy_autostart(&exe)?.is_some() {
         start_menu::save_startup(&start_menu::startup_path()?, &exe)?;
         remove_legacy_autostart(&exe)?;
+    }
+    let shortcut = start_menu::startup_path()?;
+    if start_menu::startup_owned(&shortcut, &exe)? {
+        start_menu::save_startup(&shortcut, &exe)?;
     }
     Ok(())
 }

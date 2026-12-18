@@ -32,17 +32,25 @@ pub(crate) fn init() {
     }
 }
 
+/// Shell links in the Startup folder pass their show command through
+/// STARTUPINFO. The app treats this minimized launch request as a tray start,
+/// so the shortcut needs no application-specific arguments.
+pub(crate) fn launch_hidden() -> bool {
+    let mut info = StartupInfoW::default();
+    info.cb = std::mem::size_of::<StartupInfoW>() as u32;
+    unsafe { GetStartupInfoW(&mut info) };
+    info.flags & STARTF_USESHOWWINDOW != 0 && info.show_window == SW_SHOWMINNOACTIVE as u16
+}
+
 fn ensure_shortcut(app_id: &[u16]) -> io::Result<()> {
     let exe = std::env::current_exe()?;
     let shortcut = known_folder(&FOLDERID_PROGRAMS)?.join(format!("{APP_NAME}.lnk"));
-    save_shortcut(&shortcut, &exe, "", app_id)
+    save_shortcut(&shortcut, &exe, app_id, SW_SHOWNORMAL)
 }
 
 pub(crate) fn startup_path() -> io::Result<PathBuf> {
     Ok(known_folder(&FOLDERID_STARTUP)?.join(format!("{APP_NAME}.lnk")))
 }
-
-pub(crate) const STARTUP_ARG: &str = "--autostart";
 
 // Never replace or remove a shortcut belonging to another installation.
 pub(crate) fn startup_owned(shortcut: &Path, exe: &Path) -> io::Result<bool> {
@@ -54,10 +62,10 @@ pub(crate) fn startup_owned(shortcut: &Path, exe: &Path) -> io::Result<bool> {
     let persist = link.query::<PersistFileVtable>(&IID_PERSIST_FILE)?;
     let path = wide(shortcut.as_os_str());
     check(unsafe { (persist.vtable().load)(persist.ptr, path.as_ptr(), 0) })?;
-    Ok(link.has_target(&wide(exe.as_os_str()))
-        && link
-            .query::<PropertyStoreVtable>(&IID_PROPERTY_STORE)?
-            .has_app_id(&wide(OsStr::new(APP_ID))))
+    let has_app_id = link
+        .query::<PropertyStoreVtable>(&IID_PROPERTY_STORE)?
+        .has_app_id(&wide(OsStr::new(APP_ID)));
+    Ok(has_app_id && link.resolves_to(exe))
 }
 
 pub(crate) fn save_startup(shortcut: &Path, exe: &Path) -> io::Result<()> {
@@ -67,10 +75,10 @@ pub(crate) fn save_startup(shortcut: &Path, exe: &Path) -> io::Result<()> {
             "ярлык занят другой установкой",
         ));
     }
-    save_shortcut(shortcut, exe, STARTUP_ARG, &wide(OsStr::new(APP_ID)))
+    save_shortcut(shortcut, exe, &wide(OsStr::new(APP_ID)), SW_SHOWMINNOACTIVE)
 }
 
-fn save_shortcut(shortcut: &Path, exe: &Path, args: &str, app_id: &[u16]) -> io::Result<()> {
+fn save_shortcut(shortcut: &Path, exe: &Path, app_id: &[u16], show_cmd: i32) -> io::Result<()> {
     let exe_dir = exe
         .parent()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "no executable directory"))?;
@@ -83,7 +91,7 @@ fn save_shortcut(shortcut: &Path, exe: &Path, args: &str, app_id: &[u16]) -> io:
             .parent()
             .ok_or_else(|| io::Error::other("no shortcut directory"))?,
     )?;
-    let args = wide(OsStr::new(args));
+    let args = wide(OsStr::new(""));
     let shortcut_path = wide(shortcut.as_os_str());
 
     // Don't rewrite an unchanged shortcut on every launch. Loading in read
@@ -92,7 +100,7 @@ fn save_shortcut(shortcut: &Path, exe: &Path, args: &str, app_id: &[u16]) -> io:
         let link = Com::<ShellLinkVtable>::shell_link()?;
         let persist = link.query::<PersistFileVtable>(&IID_PERSIST_FILE)?;
         if check(unsafe { (persist.vtable().load)(persist.ptr, shortcut_path.as_ptr(), 0) }).is_ok()
-            && link.matches_shortcut(&exe_path, &working_dir, &args)
+            && link.matches_shortcut(&exe_path, &working_dir, &args, show_cmd)
             && link
                 .query::<PropertyStoreVtable>(&IID_PROPERTY_STORE)?
                 .has_app_id(app_id)
@@ -120,6 +128,7 @@ fn save_shortcut(shortcut: &Path, exe: &Path, args: &str, app_id: &[u16]) -> io:
         check((v.set_path)(link.ptr, exe_path.as_ptr()))?;
         check((v.set_working_directory)(link.ptr, working_dir.as_ptr()))?;
         check((v.set_arguments)(link.ptr, args.as_ptr()))?;
+        check((v.set_show_cmd)(link.ptr, show_cmd))?;
         check((v.set_description)(link.ptr, description.as_ptr()))?;
         check((v.set_icon_location)(link.ptr, exe_path.as_ptr(), 0))?;
         check((props.vtable().set_value)(
@@ -138,30 +147,37 @@ fn save_shortcut(shortcut: &Path, exe: &Path, args: &str, app_id: &[u16]) -> io:
 
 #[cfg(test)]
 #[test]
-fn startup_link_round_trips_target_arguments_and_working_directory() -> io::Result<()> {
+fn startup_link_tracks_renamed_target_without_arguments() -> io::Result<()> {
     let dir = std::env::temp_dir().join(format!("voice-mixer-link-test-{}", std::process::id()));
     std::fs::create_dir(&dir)?;
     let shortcut = dir.join("Voice Mixer.lnk");
     let result = (|| {
-        let exe = std::env::current_exe()?;
+        let exe = dir.join("voice-mixer.exe");
+        let renamed_exe = dir.join("renamed-mixer.exe");
+        std::fs::write(&exe, b"test executable")?;
         let working_dir = exe.parent().unwrap();
         save_startup(&shortcut, &exe)?;
         assert!(startup_owned(&shortcut, &exe)?);
-        assert!(!startup_owned(&shortcut, &exe.with_file_name("other.exe"))?);
+        std::fs::rename(&exe, &renamed_exe)?;
+        assert!(startup_owned(&shortcut, &renamed_exe)?);
+        save_startup(&shortcut, &renamed_exe)?;
+        assert!(!startup_owned(&shortcut, &exe)?);
         let _apartment = Apartment::enter()?;
         let link = Com::<ShellLinkVtable>::shell_link()?;
         let file = link.query::<PersistFileVtable>(&IID_PERSIST_FILE)?;
         let path = wide(shortcut.as_os_str());
         check(unsafe { (file.vtable().load)(file.ptr, path.as_ptr(), 0) })?;
         assert!(link.matches_shortcut(
-            &wide(exe.as_os_str()),
-            &wide(working_dir.as_os_str()),
-            &wide(OsStr::new(STARTUP_ARG)),
-        ));
-        assert!(!link.matches_shortcut(
-            &wide(exe.as_os_str()),
+            &wide(renamed_exe.as_os_str()),
             &wide(working_dir.as_os_str()),
             &wide(OsStr::new("")),
+            SW_SHOWMINNOACTIVE,
+        ));
+        assert!(!link.matches_shortcut(
+            &wide(renamed_exe.as_os_str()),
+            &wide(working_dir.as_os_str()),
+            &wide(OsStr::new("")),
+            SW_SHOWNORMAL,
         ));
         Ok(())
     })();
@@ -294,7 +310,32 @@ impl Com<ShellLinkVtable> {
             && actual.starts_with(expected)
     }
 
-    fn matches_shortcut(&self, target: &[u16], working_dir: &[u16], args: &[u16]) -> bool {
+    fn resolves_to(&self, expected: &Path) -> bool {
+        let v = self.vtable();
+        let mut actual = vec![0; 32_768];
+        unsafe {
+            check((v.resolve)(self.ptr, null_mut(), SLR_NO_UI | SLR_NOUPDATE)).is_ok()
+                && check((v.get_path)(
+                    self.ptr,
+                    actual.as_mut_ptr(),
+                    actual.len() as i32,
+                    null_mut(),
+                    4,
+                ))
+                .is_ok()
+                && PathBuf::from(std::ffi::OsString::from_wide(wide_slice(actual.as_ptr())))
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case(&expected.to_string_lossy())
+        }
+    }
+
+    fn matches_shortcut(
+        &self,
+        target: &[u16],
+        working_dir: &[u16],
+        args: &[u16],
+        show_cmd: i32,
+    ) -> bool {
         let v = self.vtable();
         let mut actual = vec![0; target.len().max(working_dir.len()).max(args.len()).max(260)];
         let mut icon_index = 0;
@@ -329,6 +370,11 @@ impl Com<ShellLinkVtable> {
                         .is_ok()
                     }
                     && actual.starts_with(args)
+                    && {
+                        let mut actual_show_cmd = 0;
+                        check((v.get_show_cmd)(self.ptr, &mut actual_show_cmd)).is_ok()
+                            && actual_show_cmd == show_cmd
+                    }
             }
     }
 }
@@ -378,13 +424,36 @@ struct ShellLinkVtable {
     set_arguments: unsafe extern "system" fn(*mut c_void, *const u16) -> HResult,
     _get_hotkey: *const c_void,
     _set_hotkey: *const c_void,
-    _get_show_cmd: *const c_void,
-    _set_show_cmd: *const c_void,
+    get_show_cmd: unsafe extern "system" fn(*mut c_void, *mut i32) -> HResult,
+    set_show_cmd: unsafe extern "system" fn(*mut c_void, i32) -> HResult,
     get_icon_location: unsafe extern "system" fn(*mut c_void, *mut u16, i32, *mut i32) -> HResult,
     set_icon_location: unsafe extern "system" fn(*mut c_void, *const u16, i32) -> HResult,
     _set_relative_path: *const c_void,
-    _resolve: *const c_void,
+    resolve: unsafe extern "system" fn(*mut c_void, *mut c_void, u32) -> HResult,
     set_path: unsafe extern "system" fn(*mut c_void, *const u16) -> HResult,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct StartupInfoW {
+    cb: u32,
+    reserved: *mut u16,
+    desktop: *mut u16,
+    title: *mut u16,
+    x: u32,
+    y: u32,
+    x_size: u32,
+    y_size: u32,
+    x_count_chars: u32,
+    y_count_chars: u32,
+    fill_attribute: u32,
+    flags: u32,
+    show_window: u16,
+    reserved2_size: u16,
+    reserved2: *mut u8,
+    std_input: isize,
+    std_output: isize,
+    std_error: isize,
 }
 
 #[repr(C)]
@@ -431,6 +500,11 @@ struct PropVariant {
 }
 
 const VT_LPWSTR: u16 = 31;
+const STARTF_USESHOWWINDOW: u32 = 0x0001;
+const SW_SHOWMINNOACTIVE: i32 = 7;
+const SW_SHOWNORMAL: i32 = 1;
+const SLR_NO_UI: u32 = 0x0001;
+const SLR_NOUPDATE: u32 = 0x0008;
 const FOLDERID_STARTUP: Guid = Guid(
     0xb97d20bb,
     0xf46a,
@@ -486,4 +560,9 @@ extern "system" {
         result: *mut *mut c_void,
     ) -> HResult;
     fn PropVariantClear(value: *mut PropVariant) -> HResult;
+}
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetStartupInfoW(info: *mut StartupInfoW);
 }

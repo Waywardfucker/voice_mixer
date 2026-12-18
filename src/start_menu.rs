@@ -5,7 +5,7 @@ use std::io;
 use std::marker::PhantomData;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
-use std::ptr::null_mut;
+use std::ptr::{null_mut, NonNull};
 
 // Keep this stable across updates and executable moves; it groups the window
 // and Start menu shortcut under the same taskbar identity.
@@ -61,7 +61,7 @@ pub(crate) fn startup_owned(shortcut: &Path, exe: &Path) -> io::Result<bool> {
     let link = Com::<ShellLinkVtable>::shell_link()?;
     let persist = link.query::<PersistFileVtable>(&IID_PERSIST_FILE)?;
     let path = wide(shortcut.as_os_str());
-    check(unsafe { (persist.vtable().load)(persist.ptr, path.as_ptr(), 0) })?;
+    check(unsafe { (persist.vtable().load)(persist.ptr.as_ptr(), path.as_ptr(), 0) })?;
     let has_app_id = link
         .query::<PropertyStoreVtable>(&IID_PROPERTY_STORE)?
         .has_app_id(&wide(OsStr::new(APP_ID)));
@@ -99,7 +99,10 @@ fn save_shortcut(shortcut: &Path, exe: &Path, app_id: &[u16], show_cmd: i32) -> 
     if shortcut.is_file() {
         let link = Com::<ShellLinkVtable>::shell_link()?;
         let persist = link.query::<PersistFileVtable>(&IID_PERSIST_FILE)?;
-        if check(unsafe { (persist.vtable().load)(persist.ptr, shortcut_path.as_ptr(), 0) }).is_ok()
+        if check(unsafe {
+            (persist.vtable().load)(persist.ptr.as_ptr(), shortcut_path.as_ptr(), 0)
+        })
+        .is_ok()
             && link.matches_shortcut(&exe_path, &working_dir, &args, show_cmd)
             && link
                 .query::<PropertyStoreVtable>(&IID_PROPERTY_STORE)?
@@ -125,20 +128,27 @@ fn save_shortcut(shortcut: &Path, exe: &Path, app_id: &[u16], show_cmd: i32) -> 
     // The input PROPVARIANT borrows app_id; SetValue copies it. Only variants
     // returned by GetValue are owned and must be cleared by the caller.
     unsafe {
-        check((v.set_path)(link.ptr, exe_path.as_ptr()))?;
-        check((v.set_working_directory)(link.ptr, working_dir.as_ptr()))?;
-        check((v.set_arguments)(link.ptr, args.as_ptr()))?;
-        check((v.set_show_cmd)(link.ptr, show_cmd))?;
-        check((v.set_description)(link.ptr, description.as_ptr()))?;
-        check((v.set_icon_location)(link.ptr, exe_path.as_ptr(), 0))?;
+        check((v.set_path)(link.ptr.as_ptr(), exe_path.as_ptr()))?;
+        check((v.set_working_directory)(
+            link.ptr.as_ptr(),
+            working_dir.as_ptr(),
+        ))?;
+        check((v.set_arguments)(link.ptr.as_ptr(), args.as_ptr()))?;
+        check((v.set_show_cmd)(link.ptr.as_ptr(), show_cmd))?;
+        check((v.set_description)(link.ptr.as_ptr(), description.as_ptr()))?;
+        check((v.set_icon_location)(
+            link.ptr.as_ptr(),
+            exe_path.as_ptr(),
+            0,
+        ))?;
         check((props.vtable().set_value)(
-            props.ptr,
+            props.ptr.as_ptr(),
             &PKEY_APP_ID,
             &app_id_value,
         ))?;
-        check((props.vtable().commit)(props.ptr))?;
+        check((props.vtable().commit)(props.ptr.as_ptr()))?;
         check((persist.vtable().save)(
-            persist.ptr,
+            persist.ptr.as_ptr(),
             shortcut_path.as_ptr(),
             1,
         ))
@@ -166,7 +176,7 @@ fn startup_link_tracks_renamed_target_without_arguments() -> io::Result<()> {
         let link = Com::<ShellLinkVtable>::shell_link()?;
         let file = link.query::<PersistFileVtable>(&IID_PERSIST_FILE)?;
         let path = wide(shortcut.as_os_str());
-        check(unsafe { (file.vtable().load)(file.ptr, path.as_ptr(), 0) })?;
+        check(unsafe { (file.vtable().load)(file.ptr.as_ptr(), path.as_ptr(), 0) })?;
         assert!(link.matches_shortcut(
             &wide(renamed_exe.as_os_str()),
             &wide(working_dir.as_os_str()),
@@ -247,19 +257,21 @@ impl Drop for Apartment {
 }
 
 struct Com<V> {
-    ptr: *mut c_void,
+    ptr: NonNull<c_void>,
     table: PhantomData<V>,
 }
 
 impl<V> Com<V> {
     fn vtable(&self) -> &V {
         // COM returns an interface pointer whose first word points to its vtable.
-        unsafe { &**self.ptr.cast::<*const V>() }
+        unsafe { &**self.ptr.as_ptr().cast::<*const V>() }
     }
 
     fn query<T>(&self, iid: &Guid) -> io::Result<Com<T>> {
         let mut ptr = null_mut();
-        check(unsafe { (self.unknown().query_interface)(self.ptr, iid, &mut ptr) })?;
+        check(unsafe { (self.unknown().query_interface)(self.ptr.as_ptr(), iid, &mut ptr) })?;
+        let ptr = NonNull::new(ptr)
+            .ok_or_else(|| io::Error::other("COM returned a null interface pointer"))?;
         Ok(Com {
             ptr,
             table: PhantomData,
@@ -267,13 +279,13 @@ impl<V> Com<V> {
     }
 
     fn unknown(&self) -> &UnknownVtable {
-        unsafe { &**self.ptr.cast::<*const UnknownVtable>() }
+        unsafe { &**self.ptr.as_ptr().cast::<*const UnknownVtable>() }
     }
 }
 
 impl<V> Drop for Com<V> {
     fn drop(&mut self) {
-        unsafe { (self.unknown().release)(self.ptr) };
+        unsafe { (self.unknown().release)(self.ptr.as_ptr()) };
     }
 }
 
@@ -289,6 +301,8 @@ impl Com<ShellLinkVtable> {
                 &mut ptr,
             )
         })?; // CLSCTX_INPROC_SERVER
+        let ptr = NonNull::new(ptr)
+            .ok_or_else(|| io::Error::other("COM returned a null shell link pointer"))?;
         Ok(Self {
             ptr,
             table: PhantomData,
@@ -299,7 +313,7 @@ impl Com<ShellLinkVtable> {
         let mut actual = vec![0; expected.len().max(260)];
         check(unsafe {
             (self.vtable().get_path)(
-                self.ptr,
+                self.ptr.as_ptr(),
                 actual.as_mut_ptr(),
                 actual.len() as i32,
                 null_mut(),
@@ -314,9 +328,14 @@ impl Com<ShellLinkVtable> {
         let v = self.vtable();
         let mut actual = vec![0; 32_768];
         unsafe {
-            check((v.resolve)(self.ptr, null_mut(), SLR_NO_UI | SLR_NOUPDATE)).is_ok()
+            check((v.resolve)(
+                self.ptr.as_ptr(),
+                null_mut(),
+                SLR_NO_UI | SLR_NOUPDATE,
+            ))
+            .is_ok()
                 && check((v.get_path)(
-                    self.ptr,
+                    self.ptr.as_ptr(),
                     actual.as_mut_ptr(),
                     actual.len() as i32,
                     null_mut(),
@@ -342,7 +361,7 @@ impl Com<ShellLinkVtable> {
         self.has_target(target)
             && unsafe {
                 check((v.get_icon_location)(
-                    self.ptr,
+                    self.ptr.as_ptr(),
                     actual.as_mut_ptr(),
                     actual.len() as i32,
                     &mut icon_index,
@@ -353,7 +372,7 @@ impl Com<ShellLinkVtable> {
                     && {
                         actual.fill(0);
                         check((v.get_working_directory)(
-                            self.ptr,
+                            self.ptr.as_ptr(),
                             actual.as_mut_ptr(),
                             actual.len() as i32,
                         ))
@@ -363,7 +382,7 @@ impl Com<ShellLinkVtable> {
                     && {
                         actual.fill(0);
                         check((v.get_arguments)(
-                            self.ptr,
+                            self.ptr.as_ptr(),
                             actual.as_mut_ptr(),
                             actual.len() as i32,
                         ))
@@ -372,7 +391,7 @@ impl Com<ShellLinkVtable> {
                     && actual.starts_with(args)
                     && {
                         let mut actual_show_cmd = 0;
-                        check((v.get_show_cmd)(self.ptr, &mut actual_show_cmd)).is_ok()
+                        check((v.get_show_cmd)(self.ptr.as_ptr(), &mut actual_show_cmd)).is_ok()
                             && actual_show_cmd == show_cmd
                     }
             }
@@ -388,7 +407,7 @@ impl Com<PropertyStoreVtable> {
         };
         unsafe {
             let matched = check((self.vtable().get_value)(
-                self.ptr,
+                self.ptr.as_ptr(),
                 &PKEY_APP_ID,
                 &mut value,
             ))

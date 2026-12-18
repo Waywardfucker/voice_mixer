@@ -368,7 +368,6 @@ pub fn default_voices() -> Vec<VoiceCfg> {
             tone_high_db: -3.0,
             hp_hz: 150.0,
             lp_hz: 5500.0,
-            noise_db: -46.0,
             ..std_voice("elder", "Elder")
         },
         VoiceCfg {
@@ -379,7 +378,6 @@ pub fn default_voices() -> Vec<VoiceCfg> {
             crush_bits: 10.0,
             drive_db: 14.0,
             tone_mid_db: 3.0,
-            noise_db: -36.0,
             beeps: true,
             out_db: -3.0,
             ..std_voice("metrocop", "Metrocop HL2")
@@ -391,7 +389,6 @@ pub fn default_voices() -> Vec<VoiceCfg> {
             tone_low_db: -9.0,
             vibrato_hz: 3.2,
             vibrato_cents: 26.0,
-            noise_db: -32.0,
             comb_ms: 18.0,
             comb_fb: 0.35,
             space: 0.22,
@@ -416,7 +413,6 @@ pub fn default_voices() -> Vec<VoiceCfg> {
             lp_hz: 2600.0,
             tone_mid_db: 5.0,
             drive_db: 8.0,
-            noise_db: -42.0,
             trem_hz: 4.4,
             trem_depth: 0.09,
             out_db: -4.0,
@@ -474,6 +470,16 @@ pub fn default_voices() -> Vec<VoiceCfg> {
 /// Значения стандартного голоса по умолчанию.
 pub fn default_voice(id: &str) -> Option<VoiceCfg> {
     default_voices().into_iter().find(|v| v.id == id)
+}
+
+fn previous_default_noise(id: &str) -> Option<f32> {
+    match id {
+        "elder" => Some(-46.0),
+        "metrocop" => Some(-36.0),
+        "ghost" => Some(-32.0),
+        "retro_radio" => Some(-42.0),
+        _ => None,
+    }
 }
 
 /// Звук для Soundpad.
@@ -687,6 +693,11 @@ impl Config {
         }
         for v in front.iter_mut() {
             v.builtin = true;
+            if previous_default_noise(&v.id)
+                .is_some_and(|previous| (v.noise_db - previous).abs() < 0.01)
+            {
+                v.noise_db = -90.0;
+            }
         }
         front.extend(self.voices.drain(..));
         self.voices = front;
@@ -795,5 +806,46 @@ impl Config {
         if let Some(p) = Self::profile_path(name) {
             let _ = std::fs::remove_file(p);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn built_in_voices_default_to_noise_off() {
+        assert!(default_voices().iter().all(|voice| voice.noise_db == -90.0));
+    }
+
+    #[test]
+    fn normalize_updates_old_preset_noise_without_touching_custom_values() {
+        let mut config = Config::default();
+        let elder = config
+            .voices
+            .iter_mut()
+            .find(|voice| voice.id == "elder")
+            .unwrap();
+        elder.noise_db = -46.0;
+        let ghost = config
+            .voices
+            .iter_mut()
+            .find(|voice| voice.id == "ghost")
+            .unwrap();
+        ghost.noise_db = -28.0;
+
+        let normalized = config.normalize();
+        let elder = normalized
+            .voices
+            .iter()
+            .find(|voice| voice.id == "elder")
+            .unwrap();
+        let ghost = normalized
+            .voices
+            .iter()
+            .find(|voice| voice.id == "ghost")
+            .unwrap();
+        assert_eq!(elder.noise_db, -90.0);
+        assert_eq!(ghost.noise_db, -28.0);
     }
 }

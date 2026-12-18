@@ -652,6 +652,8 @@ struct App {
     cfg_prev: Config,
     was_visible: bool,
     repaint_until: Option<Instant>,
+    window_outer_rect: Option<egui::Rect>,
+    window_motion: Option<WindowMotion>,
     next_tray_retry: Instant,
     donate: donate::Data,
     hk_msgs: Vec<String>,
@@ -682,12 +684,91 @@ struct App {
     io_msg: String,
 }
 
+#[derive(Clone, Copy)]
+struct WindowMotion {
+    started: Instant,
+    direction: egui::Vec2,
+}
+
 impl App {
     /// Записать конфиг на диск, если есть несохранённые изменения.
     fn flush_cfg(&mut self) {
         if self.save_at.take().is_some() {
             self.cfg.save();
         }
+    }
+
+    fn track_window_motion(&mut self, ctx: &egui::Context) {
+        let current = ctx.input(|input| input.viewport().outer_rect);
+        let Some(current) = current else {
+            return;
+        };
+
+        if let Some(previous) = self.window_outer_rect {
+            let direction = current.min - previous.min;
+            let resized = (current.size() - previous.size()).length_sq() > 9.0;
+            if direction.length_sq() > 1.0 && !resized {
+                self.window_motion = Some(WindowMotion {
+                    started: Instant::now(),
+                    direction,
+                });
+            }
+        }
+        self.window_outer_rect = Some(current);
+    }
+
+    fn paint_window_motion(&mut self, ctx: &egui::Context) {
+        let Some(motion) = self.window_motion else {
+            return;
+        };
+        let duration = Duration::from_millis(240);
+        let progress = motion.started.elapsed().as_secs_f32() / duration.as_secs_f32();
+        if progress >= 1.0 {
+            self.window_motion = None;
+            return;
+        }
+
+        ctx.request_repaint_after(Duration::from_millis(16));
+        let screen = ctx.screen_rect();
+        let eased = progress * progress * (3.0 - 2.0 * progress);
+        let fade = (1.0 - progress).powi(2);
+        let length = 84.0;
+        let (center, size) = if motion.direction.x.abs() >= motion.direction.y.abs() {
+            let direction = motion.direction.x.signum();
+            let travel = (screen.width() - length).max(0.0);
+            let start = if direction > 0.0 {
+                screen.left() + length * 0.5
+            } else {
+                screen.right() - length * 0.5
+            };
+            (
+                egui::pos2(start + direction * travel * eased, screen.top() + 2.0),
+                vec2(length, 3.0),
+            )
+        } else {
+            let direction = motion.direction.y.signum();
+            let travel = (screen.height() - length).max(0.0);
+            let start = if direction > 0.0 {
+                screen.top() + length * 0.5
+            } else {
+                screen.bottom() - length * 0.5
+            };
+            (
+                egui::pos2(screen.right() - 2.0, start + direction * travel * eased),
+                vec2(3.0, length),
+            )
+        };
+        let rect = egui::Rect::from_center_size(center, size);
+        let painter = ctx.layer_painter(egui::LayerId::new(
+            egui::Order::Foreground,
+            egui::Id::new("window_motion_glint"),
+        ));
+        painter.rect_filled(
+            rect.expand(2.0),
+            3.0,
+            pal().accent.gamma_multiply(0.12 * fade),
+        );
+        painter.rect_filled(rect, 1.5, pal().accent_light.gamma_multiply(0.85 * fade));
     }
 
     fn new(ctx: &egui::Context, cfg: Config, tx: Sender<Config>, shared: Arc<Shared>) -> Self {
@@ -740,6 +821,8 @@ impl App {
             cfg_prev,
             was_visible: false,
             repaint_until: None,
+            window_outer_rect: None,
+            window_motion: None,
             next_tray_retry: Instant::now() + Duration::from_secs(2),
             donate: donate::Data::new(),
             hk_msgs: Vec::new(),
@@ -1293,7 +1376,8 @@ impl App {
                 if ui.button("Стоп всё").clicked() {
                     shared.pad.stop_all();
                 }
-                ui.checkbox(
+                visible_checkbox(
+                    ui,
                     &mut self.cfg.pad_exclusive,
                     "Новый звук останавливает предыдущий",
                 );
@@ -1387,7 +1471,7 @@ impl App {
                             ui.selectable_value(&mut self.pad_group, g.clone(), g.as_str());
                         }
                     });
-                ui.checkbox(&mut self.pad_sort, "по алфавиту");
+                visible_checkbox(ui, &mut self.pad_sort, "по алфавиту");
                 ui.selectable_value(&mut self.cfg.pad_view, "Плитки".to_string(), "Плитки");
                 ui.selectable_value(&mut self.cfg.pad_view, "Список".to_string(), "Список");
                 let pp_text = if self.cfg.pad_per_page == 0 {
@@ -1658,7 +1742,8 @@ impl App {
                     }),
             );
         });
-        ui.checkbox(
+        visible_checkbox(
+            ui,
             &mut self.cfg.sounds[i].looped,
             "зациклить (повторное нажатие — стоп)",
         );
@@ -1710,7 +1795,7 @@ impl App {
                             .map(|x| x / 100.0)
                     }),
             );
-            ui.checkbox(&mut self.cfg.sounds[i].looped, "зациклить");
+            visible_checkbox(ui, &mut self.cfg.sounds[i].looped, "зациклить");
             mode_combo(ui, ("pad_mode_row", i), &mut self.cfg.sounds[i].exclusive);
             ui.add(
                 TextEdit::singleline(&mut self.cfg.sounds[i].group)
@@ -1901,7 +1986,7 @@ impl App {
         let mut shift: Option<isize> = None;
         card(ui, &title, |ui| {
             ui.horizontal(|ui| {
-                ui.checkbox(&mut self.cfg.mics[sel].enabled, "Включён");
+                visible_checkbox(ui, &mut self.cfg.mics[sel].enabled, "Включён");
                 if is_active {
                     status_dot(ui, GREEN, "в работе", true);
                 } else {
@@ -1975,7 +2060,7 @@ impl App {
                         " дБ",
                         0.5,
                     );
-                    ui.checkbox(&mut m.muted, "Микрофон выключен (mute)");
+                    visible_checkbox(ui, &mut m.muted, "Микрофон выключен (mute)");
                     if is_active {
                         ui.horizontal(|ui| {
                             meter(ui, shared.mic.level(), ui.available_width());
@@ -1985,15 +2070,16 @@ impl App {
             } else {
                 card(ui, "Фильтры", |ui| {
                     let m = &mut self.cfg.mics[sel];
-                    ui.checkbox(&mut m.invert_phase, "Инвертировать фазу");
-                    ui.checkbox(&mut m.mono, "Слить в моно");
-                    ui.checkbox(
+                    visible_checkbox(ui, &mut m.invert_phase, "Инвертировать фазу");
+                    visible_checkbox(ui, &mut m.mono, "Слить в моно");
+                    visible_checkbox(
+                        ui,
                         &mut m.hpf_on,
                         "Фильтр низких частот (убирает гул и «бубнёж»)",
                     );
                     ui.add_enabled_ui(m.hpf_on, |ui| {
                         slider_row(ui, "Частота среза", &mut m.hpf_hz, 20.0..=400.0, " Гц", 5.0);
-                        ui.checkbox(&mut m.hpf_steep, "Круче (24 дБ на октаву вместо 12)");
+                        visible_checkbox(ui, &mut m.hpf_steep, "Круче (24 дБ на октаву вместо 12)");
                     });
                 });
             }
@@ -2003,7 +2089,11 @@ impl App {
             if left {
                 card(ui, "Гейт по уровню", |ui| {
                     let m = &mut self.cfg.mics[sel];
-                    ui.checkbox(&mut m.lgate_on, "Глушить микрофон, пока сигнал тише порога");
+                    visible_checkbox(
+                        ui,
+                        &mut m.lgate_on,
+                        "Глушить микрофон, пока сигнал тише порога",
+                    );
                     ui.add_enabled_ui(m.lgate_on, |ui| {
                         slider_row(
                             ui,
@@ -2041,17 +2131,17 @@ impl App {
             } else {
                 card(ui, "Шумоподавление · RNNoise", |ui| {
                     let m = &mut self.cfg.mics[sel];
-                    ui.checkbox(&mut m.denoise_on, "Шумоподавление");
+                    visible_checkbox(ui, &mut m.denoise_on, "Шумоподавление");
                     ui.add_enabled_ui(m.denoise_on, |ui| {
                 pct_row(ui, "Сила", &mut m.denoise_amount, 0.0..=1.0);
-                ui.checkbox(&mut m.denoise_strong, "Усиленное: два прохода подряд (сильнее давит шум)");
+                visible_checkbox(ui, &mut m.denoise_strong, "Усиленное: два прохода подряд (сильнее давит шум)");
                 ui.label(
                     RichText::new("Убирает фоновый шум, шум вентиляторов и стук клавиш. Добавляет ~10 мс к задержке микрофона.")
                         .small()
                         .color(pal().dim),
                 );
                 ui.add_space(4.0);
-                ui.checkbox(&mut m.gate_on, "Гейт по голосу: глушить микрофон, пока вы молчите");
+                visible_checkbox(ui, &mut m.gate_on, "Гейт по голосу: глушить микрофон, пока вы молчите");
                 ui.add_enabled_ui(m.gate_on, |ui| {
                     pct_row(ui, "Порог голоса", &mut m.gate_threshold, 0.05..=0.95);
                     slider_row(ui, "Удержание", &mut m.gate_hold_ms, 0.0..=600.0, " мс", 10.0);
@@ -2080,7 +2170,7 @@ impl App {
                 // ── эквалайзер ──
                 card(ui, "Эквалайзер", |ui| {
                     let m = &mut self.cfg.mics[sel];
-                    ui.checkbox(&mut m.eq_on, "Трёхполосный эквалайзер");
+                    visible_checkbox(ui, &mut m.eq_on, "Трёхполосный эквалайзер");
                     ui.add_enabled_ui(m.eq_on, |ui| {
                         slider_row(
                             ui,
@@ -2117,7 +2207,7 @@ impl App {
                 // ── компрессор ──
                 card(ui, "Компрессор", |ui| {
                     let m = &mut self.cfg.mics[sel];
-                    ui.checkbox(&mut m.comp_on, "Выравнивать громкость (компрессор)");
+                    visible_checkbox(ui, &mut m.comp_on, "Выравнивать громкость (компрессор)");
                     ui.add_enabled_ui(m.comp_on, |ui| {
                         slider_row(
                             ui,
@@ -2331,7 +2421,7 @@ impl App {
     fn ui_voices(&mut self, ui: &mut egui::Ui) {
         // ── включение и выбор ──
         card(ui, "Смена голоса", |ui| {
-            ui.checkbox(&mut self.cfg.voice_enabled, "Включить смену голоса");
+            visible_checkbox(ui, &mut self.cfg.voice_enabled, "Включить смену голоса");
             let active_name = self
                 .cfg
                 .voices
@@ -2508,7 +2598,8 @@ impl App {
             } else {
                 card(ui, "Автотюн", |ui| {
                     let v = &mut self.cfg.voices[idx];
-                    ui.checkbox(
+                    visible_checkbox(
+                        ui,
                         &mut v.autotune,
                         "Подтягивать голос к нотам выбранного строя",
                     );
@@ -2545,88 +2636,7 @@ impl App {
             }
         });
 
-        card(ui, "Эффекты", |ui| {
-            let v = &mut self.cfg.voices[idx];
-            slider_row(
-                ui,
-                "Робот, частота (0 — выкл)",
-                &mut v.robot_hz,
-                0.0..=300.0,
-                " Гц",
-                1.0,
-            );
-            pct_row(ui, "Робот, сила", &mut v.robot_mix, 0.0..=1.0);
-            slider_row(
-                ui,
-                "Металл, задержка (0 — выкл)",
-                &mut v.comb_ms,
-                0.0..=20.0,
-                " мс",
-                0.5,
-            );
-            pct_row(ui, "Металл, отзвук", &mut v.comb_fb, 0.0..=0.9);
-            slider_row(
-                ui,
-                "Огрубление, частота (1 — выкл)",
-                &mut v.crush_div,
-                1.0..=16.0,
-                " ×",
-                1.0,
-            );
-            slider_row(
-                ui,
-                "Огрубление, разрядность (16 — выкл)",
-                &mut v.crush_bits,
-                4.0..=16.0,
-                " бит",
-                1.0,
-            );
-            slider_row(
-                ui,
-                "Реверберация и хорус",
-                &mut v.space,
-                0.0..=1.0,
-                "",
-                0.01,
-            );
-            slider_row(ui, "Цифровые провалы", &mut v.glitch, 0.0..=1.0, "", 0.01);
-            slider_row(
-                ui,
-                "Срез низов (0 — выкл)",
-                &mut v.hp_hz,
-                0.0..=1000.0,
-                " Гц",
-                10.0,
-            );
-            slider_row(
-                ui,
-                "Срез верхов (0 — выкл)",
-                &mut v.lp_hz,
-                0.0..=12000.0,
-                " Гц",
-                100.0,
-            );
-            slider_row(ui, "Искажение", &mut v.drive_db, 0.0..=40.0, " дБ", 0.5);
-            slider_row(
-                ui,
-                "Тремоло, частота",
-                &mut v.trem_hz,
-                0.0..=60.0,
-                " Гц",
-                0.5,
-            );
-            pct_row(ui, "Тремоло, глубина", &mut v.trem_depth, 0.0..=1.0);
-            slider_row(
-                ui,
-                "Шум (−90 — выкл)",
-                &mut v.noise_db,
-                -90.0..=-20.0,
-                " дБ",
-                1.0,
-            );
-            ui.checkbox(&mut v.noise_speaking, "Шум только пока вы говорите");
-            ui.checkbox(&mut v.beeps, "Сигналы рации в начале и в конце фразы");
-        });
+        voice_effects(ui, &mut self.cfg.voices[idx]);
 
         card(ui, "Итог", |ui| {
             let v = &mut self.cfg.voices[idx];
@@ -2769,7 +2779,8 @@ impl App {
             ui,
             "Прослушивание · что уходит в Line 2",
             |ui| {
-                ui.checkbox(
+                visible_checkbox(
+                    ui,
                     &mut self.cfg.monitor_on,
                     "Слышать итоговый микс в этом устройстве",
                 );
@@ -2806,7 +2817,8 @@ impl App {
         responsive_pair(ui, |ui, left| {
             if left {
                 card(ui, "Поведение Soundpad", |ui| {
-                    ui.checkbox(
+                    visible_checkbox(
+                        ui,
                         &mut self.cfg.pad_exclusive,
                         "Новый звук останавливает предыдущий (по умолчанию)",
                     );
@@ -2815,7 +2827,8 @@ impl App {
                     .small()
                     .color(pal().dim),
             );
-                    ui.checkbox(
+                    visible_checkbox(
+                        ui,
                         &mut self.cfg.pad_allow_bare,
                         "Разрешить бинды звуков без Ctrl, Alt и Shift",
                     );
@@ -3028,7 +3041,8 @@ impl App {
                     format!("https://github.com/{}/releases/latest", update::REPO),
                 );
             }
-            ui.checkbox(
+            visible_checkbox(
+                ui,
                 &mut self.cfg.update_check,
                 "Проверять обновления при запуске и раз в 6 часов",
             );
@@ -3084,7 +3098,8 @@ impl App {
             if let Some(error) = &self.autostart_error {
                 ui.colored_label(RED, format!("Не удалось настроить автозапуск: {error}"));
             }
-            ui.checkbox(
+            visible_checkbox(
+                ui,
                 &mut self.cfg.tray_on_close,
                 "Закрытие окна сворачивает в трей",
             );
@@ -3171,6 +3186,9 @@ impl eframe::App for App {
         let minimized = ctx.input(|i| i.viewport().minimized).unwrap_or(false);
         // Рисуем уже в кадре показа, не дожидаясь обновления флага minimized от winit.
         let visible = VISIBLE.load(Ordering::Relaxed) && (show || !minimized);
+        if visible {
+            self.track_window_motion(ctx);
+        }
         if visible && (show || !self.was_visible) {
             self.repaint_until = Some(Instant::now() + Duration::from_millis(350));
         }
@@ -3228,6 +3246,7 @@ impl eframe::App for App {
                             });
                     });
                 });
+            self.paint_window_motion(ctx);
         }
         // Изменения сравниваются с копией, сохранённой после прошлого изменения (а не с клоном на каждый кадр).
         // Так замечаются и правки до построения интерфейса: перетащенные файлы, назначение бинда.
@@ -3286,6 +3305,157 @@ impl eframe::App for App {
 
 fn pad_columns(width: f32) -> usize {
     ((width + 8.0) / 172.0).floor().max(1.0) as usize
+}
+
+fn voice_effect_columns(width: f32) -> usize {
+    if width >= 1180.0 {
+        3
+    } else if width >= 650.0 {
+        2
+    } else {
+        1
+    }
+}
+
+fn voice_effects(ui: &mut egui::Ui, voice: &mut config::VoiceCfg) {
+    card(ui, "Эффекты", |ui| {
+        let width = ui.available_width();
+        let count = voice_effect_columns(width);
+        let rows = 16_usize.div_ceil(count);
+        let spacing = ui.spacing().item_spacing.x;
+        let column_width = (width - spacing * (count - 1) as f32) / count as f32;
+
+        ui.columns(count, |columns| {
+            for (column_index, column) in columns.iter_mut().enumerate() {
+                column.set_width(column_width);
+                let mut clip = column.clip_rect();
+                clip.set_right(clip.right().min(column.max_rect().right()));
+                column.set_clip_rect(clip);
+                column.push_id(column_index, |ui| {
+                    for row in 0..rows {
+                        let effect = row * count + column_index;
+                        if effect >= 16 {
+                            break;
+                        }
+                        match effect {
+                            0 => slider_row(
+                                ui,
+                                "Робот, частота (0 — выкл)",
+                                &mut voice.robot_hz,
+                                0.0..=300.0,
+                                " Гц",
+                                1.0,
+                            ),
+                            1 => {
+                                pct_row(ui, "Робот, сила", &mut voice.robot_mix, 0.0..=1.0);
+                            }
+                            2 => slider_row(
+                                ui,
+                                "Металл, задержка (0 — выкл)",
+                                &mut voice.comb_ms,
+                                0.0..=20.0,
+                                " мс",
+                                0.5,
+                            ),
+                            3 => {
+                                pct_row(ui, "Металл, отзвук", &mut voice.comb_fb, 0.0..=0.9);
+                            }
+                            4 => slider_row(
+                                ui,
+                                "Огрубление, частота (1 — выкл)",
+                                &mut voice.crush_div,
+                                1.0..=16.0,
+                                " ×",
+                                1.0,
+                            ),
+                            5 => slider_row(
+                                ui,
+                                "Огрубление, разрядность (16 — выкл)",
+                                &mut voice.crush_bits,
+                                4.0..=16.0,
+                                " бит",
+                                1.0,
+                            ),
+                            6 => slider_row(
+                                ui,
+                                "Реверберация и хорус",
+                                &mut voice.space,
+                                0.0..=1.0,
+                                "",
+                                0.01,
+                            ),
+                            7 => slider_row(
+                                ui,
+                                "Цифровые провалы",
+                                &mut voice.glitch,
+                                0.0..=1.0,
+                                "",
+                                0.01,
+                            ),
+                            8 => slider_row(
+                                ui,
+                                "Срез низов (0 — выкл)",
+                                &mut voice.hp_hz,
+                                0.0..=1000.0,
+                                " Гц",
+                                10.0,
+                            ),
+                            9 => slider_row(
+                                ui,
+                                "Срез верхов (0 — выкл)",
+                                &mut voice.lp_hz,
+                                0.0..=12000.0,
+                                " Гц",
+                                100.0,
+                            ),
+                            10 => slider_row(
+                                ui,
+                                "Искажение",
+                                &mut voice.drive_db,
+                                0.0..=40.0,
+                                " дБ",
+                                0.5,
+                            ),
+                            11 => slider_row(
+                                ui,
+                                "Тремоло, частота",
+                                &mut voice.trem_hz,
+                                0.0..=60.0,
+                                " Гц",
+                                0.5,
+                            ),
+                            12 => {
+                                pct_row(ui, "Тремоло, глубина", &mut voice.trem_depth, 0.0..=1.0);
+                            }
+                            13 => slider_row(
+                                ui,
+                                "Шум (−90 — выкл)",
+                                &mut voice.noise_db,
+                                -90.0..=-20.0,
+                                " дБ",
+                                1.0,
+                            ),
+                            14 => {
+                                visible_checkbox(
+                                    ui,
+                                    &mut voice.noise_speaking,
+                                    "Шум только пока вы говорите",
+                                );
+                            }
+                            15 => {
+                                visible_checkbox(
+                                    ui,
+                                    &mut voice.beeps,
+                                    "Сигналы рации в начале и в конце фразы",
+                                );
+                            }
+                            _ => unreachable!(),
+                        }
+                    }
+                });
+            }
+        });
+    });
 }
 
 fn responsive_pair(ui: &mut egui::Ui, draw: impl FnMut(&mut egui::Ui, bool)) {
@@ -3736,6 +3906,35 @@ fn add_app(cfg: &mut Config, label: &str, exe: &str) {
         exe,
         ..Default::default()
     });
+}
+
+fn visible_checkbox(
+    ui: &mut egui::Ui,
+    checked: &mut bool,
+    label: impl Into<egui::WidgetText>,
+) -> egui::Response {
+    ui.scope(|ui| {
+        let p = pal();
+        ui.spacing_mut().icon_width = 18.0;
+        ui.spacing_mut().icon_spacing = 8.0;
+        let widgets = &mut ui.style_mut().visuals.widgets;
+        for visuals in [&mut widgets.inactive, &mut widgets.hovered] {
+            visuals.bg_fill = p.bg;
+            visuals.bg_stroke = Stroke::new(1.5_f32, p.accent_light);
+            visuals.fg_stroke = Stroke::new(2.0_f32, Color32::WHITE);
+            visuals.rounding = Rounding::same(5.0);
+        }
+        widgets.active.bg_fill = p.accent;
+        widgets.active.bg_stroke = Stroke::new(1.6_f32, p.accent_light);
+        widgets.active.fg_stroke = Stroke::new(2.0_f32, Color32::WHITE);
+        widgets.active.rounding = Rounding::same(5.0);
+        widgets.noninteractive.bg_fill = p.bg;
+        widgets.noninteractive.bg_stroke = Stroke::new(1.2_f32, p.dim);
+        widgets.noninteractive.fg_stroke = Stroke::new(1.8_f32, p.dim);
+        widgets.noninteractive.rounding = Rounding::same(5.0);
+        ui.checkbox(checked, label)
+    })
+    .inner
 }
 
 fn apply_style(ctx: &egui::Context) {
@@ -4311,6 +4510,41 @@ mod layout_tests {
             four <= one + 16.0,
             "four clips should fit in one row: {four} vs {one}"
         );
+    }
+
+    #[test]
+    fn voice_effects_reflow_and_fit_window_widths() {
+        let render = |width| {
+            let ctx = egui::Context::default();
+            apply_style(&ctx);
+            let mut voice = config::VoiceCfg::default();
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        vec2(width, 900.0),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::none().inner_margin(16.0))
+                        .show(ctx, |ui| {
+                            let right = ui.max_rect().right();
+                            voice_effects(ui, &mut voice);
+                            assert!(ui.min_rect().right() <= right + 1.0);
+                        });
+                },
+            );
+        };
+
+        assert_eq!(voice_effect_columns(600.0), 1);
+        assert_eq!(voice_effect_columns(760.0), 2);
+        assert_eq!(voice_effect_columns(1180.0), 3);
+        assert_eq!(voice_effect_columns(1600.0), 3);
+        for width in [620.0, 760.0, 1180.0, 1600.0, 1920.0] {
+            render(width);
+        }
     }
 
     #[test]

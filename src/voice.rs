@@ -57,18 +57,22 @@ fn amplitude(db: f32) -> f32 {
 // ───────────────────────────── Автотюн ─────────────────────────────
 
 const YIN_BUF: usize = 1024;
-const YIN_W: usize = 384;
-const TAU_MIN: usize = 24;
-const TAU_MAX: usize = 170;
+const YIN_W: usize = 480;
+const TAU_MIN: usize = 10;
+const TAU_MAX: usize = 240;
 const FS_D: f32 = 12_000.0; // частота после децимации в 4 раза
 const HOP: usize = 64; // шаг анализа, отсчётов при 12 кГц (≈5 мс)
+const DECIMATOR_ALPHA: f32 = 0.42;
+const MISSES_BEFORE_RELEASE: u8 = 8;
 
 struct Autotune {
     dec: [f32; YIN_BUF],
     pos: usize,
+    decimator: [f32; 3],
     acc: f32,
     acc_n: u32,
     hop_cnt: usize,
+    missed_hops: u8,
     /// Целевое отношение частот (1.0 — не трогать)
     target: f32,
     /// Текущее сглаженное отношение
@@ -80,9 +84,11 @@ impl Autotune {
         Self {
             dec: [0.0; YIN_BUF],
             pos: 0,
+            decimator: [0.0; 3],
             acc: 0.0,
             acc_n: 0,
             hop_cnt: 0,
+            missed_hops: 0,
             target: 1.0,
             ratio: 1.0,
         }
@@ -90,7 +96,12 @@ impl Autotune {
 
     /// Принять отсчёт; раз в шаг анализа обновляет целевое отношение частот.
     fn push(&mut self, x: f32, key: u8, scale: u8) {
-        self.acc += x;
+        let mut filtered = x;
+        for state in &mut self.decimator {
+            *state += DECIMATOR_ALPHA * (filtered - *state);
+            filtered = *state;
+        }
+        self.acc += filtered;
         self.acc_n += 1;
         if self.acc_n < 4 {
             return;
@@ -105,13 +116,21 @@ impl Autotune {
         }
         self.hop_cnt = 0;
         self.target = match self.detect() {
-            Some(f0) if (70.0..=500.0).contains(&f0) => {
+            Some(f0) if (50.0..=1_100.0).contains(&f0) => {
+                self.missed_hops = 0;
                 let midi = 69.0 + 12.0 * (f0 / 440.0).log2();
                 let note = nearest_note(midi, key, scale);
                 let target_hz = 440.0 * ((note - 69.0) / 12.0).exp2();
                 (target_hz / f0).clamp(0.7, 1.4)
             }
-            _ => 1.0,
+            _ => {
+                self.missed_hops = self.missed_hops.saturating_add(1);
+                if self.missed_hops >= MISSES_BEFORE_RELEASE {
+                    1.0
+                } else {
+                    self.target
+                }
+            }
         };
     }
 
@@ -126,7 +145,7 @@ impl Autotune {
         for v in &x[..YIN_W] {
             energy += v * v;
         }
-        if (energy / YIN_W as f32).sqrt() < 0.01 {
+        if (energy / YIN_W as f32).sqrt() < 0.003 {
             return None;
         }
         let mut d = [0f32; TAU_MAX + 1];
@@ -300,6 +319,10 @@ impl VoiceFx {
 
     /// Применить новые параметры голоса (состояние фильтров и задержек сохраняется).
     pub fn update(&mut self, p: &VoiceCfg) {
+        if p.id != self.p.id || (!self.p.autotune && p.autotune) {
+            self.at = Autotune::new();
+            self.ratio_cur = 1.0;
+        }
         if p.id != self.p.id || (p.space > 0.0 && self.space_mix == 0.0) {
             self.space.buf.fill(0.0);
             self.space.damp = 0.0;
@@ -552,5 +575,119 @@ impl VoiceFx {
         let w = wet.clamp(0.0, 1.0);
         let out = x * (1.0 - w) + y * w;
         out * self.out_gain
+    }
+}
+
+#[cfg(test)]
+mod autotune_tests {
+    use super::*;
+
+    fn feed_tone(autotune: &mut Autotune, frequency: f32, amplitude: f32, seconds: f32) {
+        let samples = (FS * seconds) as usize;
+        for index in 0..samples {
+            let phase = TAU * frequency * index as f32 / FS;
+            autotune.push(amplitude * phase.sin(), 9, 0);
+        }
+    }
+
+    #[test]
+    fn detects_singing_range_and_quiet_tones() {
+        for frequency in [55.0, 82.41, 220.0, 440.0, 880.0] {
+            let mut autotune = Autotune::new();
+            feed_tone(&mut autotune, frequency, 0.08, 0.25);
+            let detected = autotune.detect().expect("tone should be detected");
+            let relative_error = (detected - frequency).abs() / frequency;
+            assert!(
+                relative_error < 0.025,
+                "expected {frequency} Hz, detected {detected} Hz"
+            );
+        }
+
+        let mut quiet = Autotune::new();
+        feed_tone(&mut quiet, 220.0, 0.005, 0.25);
+        let detected = quiet.detect().expect("quiet tone should be detected");
+        assert!((detected - 220.0).abs() < 5.0, "detected {detected} Hz");
+    }
+
+    #[test]
+    fn corrects_detuned_a4_toward_chromatic_target() {
+        let mut autotune = Autotune::new();
+        feed_tone(&mut autotune, 450.0, 0.08, 0.25);
+        let expected = 440.0 / 450.0;
+        assert!(
+            (autotune.target - expected).abs() < 0.015,
+            "expected ratio {expected}, got {}",
+            autotune.target
+        );
+    }
+
+    #[test]
+    fn keeps_the_fundamental_when_upper_harmonics_are_louder() {
+        let mut autotune = Autotune::new();
+        for index in 0..(FS * 0.25) as usize {
+            let phase = TAU * 130.81 * index as f32 / FS;
+            let voice =
+                0.015 * phase.sin() + 0.08 * (2.0 * phase).sin() + 0.035 * (3.0 * phase).sin();
+            autotune.push(voice, 9, 0);
+        }
+
+        let detected = autotune
+            .detect()
+            .expect("harmonic voice should be detected");
+        assert!(
+            (detected - 130.81).abs() < 5.0,
+            "expected the fundamental, detected {detected} Hz"
+        );
+    }
+
+    #[test]
+    fn holds_pitch_through_brief_gaps_then_returns_to_unity() {
+        let mut autotune = Autotune::new();
+        feed_tone(&mut autotune, 450.0, 0.08, 0.25);
+        let tuned_ratio = autotune.target;
+        assert!((tuned_ratio - 1.0).abs() > 0.01);
+
+        feed_tone(&mut autotune, 0.0, 0.0, 0.02);
+        assert_eq!(autotune.target, tuned_ratio);
+
+        feed_tone(&mut autotune, 0.0, 0.0, 0.15);
+        assert_eq!(autotune.target, 1.0);
+    }
+
+    #[test]
+    fn rejects_unvoiced_noise() {
+        let mut autotune = Autotune::new();
+        let mut random = 0x1357_9bdf_u32;
+        for _ in 0..(FS * 0.25) as usize {
+            random ^= random << 13;
+            random ^= random >> 17;
+            random ^= random << 5;
+            let sample = (random as f32 / u32::MAX as f32) * 0.06 - 0.03;
+            autotune.push(sample, 9, 0);
+        }
+        assert!(autotune.detect().is_none());
+    }
+
+    #[test]
+    fn re_enabling_autotune_discards_stale_pitch() {
+        let mut fx = VoiceFx::new();
+        let mut preset = VoiceCfg {
+            id: "test".into(),
+            autotune: true,
+            ..Default::default()
+        };
+        fx.update(&preset);
+        fx.at.target = 0.9;
+        fx.at.ratio = 0.9;
+        fx.ratio_cur = 0.9;
+
+        preset.autotune = false;
+        fx.update(&preset);
+        preset.autotune = true;
+        fx.update(&preset);
+
+        assert_eq!(fx.at.target, 1.0);
+        assert_eq!(fx.at.ratio, 1.0);
+        assert_eq!(fx.ratio_cur, 1.0);
     }
 }

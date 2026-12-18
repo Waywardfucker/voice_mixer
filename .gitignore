@@ -5,3 +5,6 @@
 *.rar
 *.zip
 *.pdb
+
+# Локальные планы
+/.superpowers/

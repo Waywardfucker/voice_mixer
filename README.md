@@ -6,7 +6,7 @@
 
 **Смешивает голос с микрофона, звук выбранных приложений и Soundpad в один виртуальный микрофон.**
 
-![Version](https://img.shields.io/badge/version-0.8.0-7c5cff?style=flat-square)
+![Version](https://img.shields.io/badge/version-0.8.1-7c5cff?style=flat-square)
 ![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11-0078d4?style=flat-square)
 ![Language](https://img.shields.io/badge/rust-stable-f74c00?style=flat-square)
 ![License](https://img.shields.io/badge/license-MIT-2ea043?style=flat-square)
@@ -87,7 +87,7 @@
 
 ### Автозапуск Windows
 
-Включите **«Запускать вместе с Windows (свёрнутым в трей)»** в настройках. Программа создаст `Voice Mixer.lnk` в папке автозагрузки текущего пользователя (`shell:startup`). Ярлык запускает EXE с аргументом `--autostart` и использует папку EXE как рабочую. Обычный ярлык в меню «Пуск» открывает окно как прежде. Храните EXE в постоянной папке, в которую у вас есть право записи.
+Включите **«Запускать вместе с Windows (свёрнутым в трей)»** в настройках. Программа создаст `Voice Mixer.lnk` в папке автозагрузки текущего пользователя (`shell:startup`). Ярлык запускает программу без аргументов и передаёт Windows команду открыть её скрытой, после чего она остаётся в трее. Ссылка Windows отслеживает переименование и перемещение файла. Когда приложение запустится из нового места, оно обновит ярлык. Обычный ярлык в меню «Пуск» открывает окно как прежде.
 
 ### Профили
 
@@ -231,7 +231,7 @@ cd voice_mixer
 cargo build --release
 ```
 
-Готовый файл: `target\release\voice-mixer.exe`. Автозапуск Windows использует `--autostart` и оставляет окно в трее независимо от настройки закрытия окна. Для запуска сразу в трее также подходит `voice-mixer.exe --minimized`; без этих флагов окно открывается как обычно. Как выпускать релизы: [RELEASE.md](RELEASE.md).
+Готовый файл: `target\release\voice-mixer.exe`. Автозапуск Windows открывает окно скрытым и оставляет программу в трее независимо от настройки закрытия окна. Для ручного запуска сразу в трей можно передать `--minimized`; без аргумента окно открывается как обычно. Как выпускать релизы: [RELEASE.md](RELEASE.md).
 
 <details>
 <summary><strong>Стек и структура проекта</strong></summary>

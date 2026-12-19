@@ -491,6 +491,215 @@ fn custom_titlebar_enabled(native_frame: bool) -> bool {
     !native_frame
 }
 
+#[derive(Clone, Copy)]
+enum TitlebarIcon {
+    Minimize,
+    Maximize,
+    Restore,
+    Close,
+}
+
+fn titlebar_control(
+    ui: &mut egui::Ui,
+    size: egui::Vec2,
+    label: &'static str,
+    icon: TitlebarIcon,
+) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    let highlighted = response.hovered() || response.has_focus();
+    let hover =
+        ui.ctx()
+            .animate_bool_with_time(response.id, highlighted, ui.style().animation_time);
+    let close = matches!(icon, TitlebarIcon::Close);
+    let close_color = Color32::from_rgb(188, 55, 64);
+    let background = if close {
+        donate::mix(pal().card, close_color, hover * 0.8)
+    } else {
+        donate::mix(pal().card, pal().accent, hover * 0.28)
+    };
+    let outline = if close {
+        donate::mix(pal().accent_light, Color32::WHITE, hover)
+    } else {
+        donate::mix(pal().accent, pal().accent_light, hover)
+    };
+    let color = donate::mix(pal().dim, Color32::WHITE, hover);
+    let painter = ui.painter();
+    painter.rect_filled(rect, Rounding::same(5.0), background);
+    painter.rect_stroke(
+        rect.shrink(0.5),
+        Rounding::same(5.0),
+        Stroke::new(1.2 + hover * 0.6, outline),
+    );
+
+    let center = rect.center();
+    let stroke = Stroke::new(1.6_f32, color);
+    match icon {
+        TitlebarIcon::Minimize => {
+            painter.line_segment([center + vec2(-5.0, 3.0), center + vec2(5.0, 3.0)], stroke);
+        }
+        TitlebarIcon::Maximize => {
+            painter.rect_stroke(
+                egui::Rect::from_center_size(center, vec2(10.0, 10.0)),
+                Rounding::ZERO,
+                stroke,
+            );
+        }
+        TitlebarIcon::Restore => {
+            painter.rect_stroke(
+                egui::Rect::from_center_size(center + vec2(-1.5, 1.0), vec2(9.0, 9.0)),
+                Rounding::ZERO,
+                stroke,
+            );
+            painter.rect_stroke(
+                egui::Rect::from_center_size(center + vec2(1.5, -1.0), vec2(9.0, 9.0)),
+                Rounding::ZERO,
+                stroke,
+            );
+        }
+        TitlebarIcon::Close => {
+            painter.line_segment([center + vec2(-4.5, -4.5), center + vec2(4.5, 4.5)], stroke);
+            painter.line_segment([center + vec2(4.5, -4.5), center + vec2(-4.5, 4.5)], stroke);
+        }
+    }
+
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), label)
+    });
+    response.on_hover_text(label)
+}
+
+fn paint_snowflake(painter: &egui::Painter, center: egui::Pos2) {
+    let stroke = Stroke::new(1.4_f32, pal().accent_light);
+    let radius = 5.0;
+    for angle in [
+        0.0_f32,
+        std::f32::consts::FRAC_PI_3,
+        2.0 * std::f32::consts::FRAC_PI_3,
+    ] {
+        let axis = vec2(angle.cos(), angle.sin()) * radius;
+        painter.line_segment([center - axis, center + axis], stroke);
+    }
+}
+
+fn window_resize_edges(ctx: &egui::Context) {
+    if ctx.input(|input| input.viewport().maximized.unwrap_or(false)) {
+        return;
+    }
+
+    let screen = ctx.screen_rect();
+    let edge = 8.0;
+    let corner = 18.0;
+    let zones = [
+        (
+            "north",
+            egui::viewport::ResizeDirection::North,
+            egui::CursorIcon::ResizeVertical,
+            egui::Rect::from_min_max(
+                egui::pos2(screen.left() + corner, screen.top()),
+                egui::pos2(screen.right() - corner, screen.top() + edge),
+            ),
+        ),
+        (
+            "south",
+            egui::viewport::ResizeDirection::South,
+            egui::CursorIcon::ResizeVertical,
+            egui::Rect::from_min_max(
+                egui::pos2(screen.left() + corner, screen.bottom() - edge),
+                egui::pos2(screen.right() - corner, screen.bottom()),
+            ),
+        ),
+        (
+            "east",
+            egui::viewport::ResizeDirection::East,
+            egui::CursorIcon::ResizeHorizontal,
+            egui::Rect::from_min_max(
+                egui::pos2(screen.right() - edge, screen.top() + corner),
+                egui::pos2(screen.right(), screen.bottom() - corner),
+            ),
+        ),
+        (
+            "west",
+            egui::viewport::ResizeDirection::West,
+            egui::CursorIcon::ResizeHorizontal,
+            egui::Rect::from_min_max(
+                egui::pos2(screen.left(), screen.top() + corner),
+                egui::pos2(screen.left() + edge, screen.bottom() - corner),
+            ),
+        ),
+        (
+            "north_east",
+            egui::viewport::ResizeDirection::NorthEast,
+            egui::CursorIcon::ResizeNeSw,
+            egui::Rect::from_min_max(
+                egui::pos2(screen.right() - corner, screen.top()),
+                egui::pos2(screen.right(), screen.top() + corner),
+            ),
+        ),
+        (
+            "north_west",
+            egui::viewport::ResizeDirection::NorthWest,
+            egui::CursorIcon::ResizeNwSe,
+            egui::Rect::from_min_max(
+                egui::pos2(screen.left(), screen.top()),
+                egui::pos2(screen.left() + corner, screen.top() + corner),
+            ),
+        ),
+        (
+            "south_east",
+            egui::viewport::ResizeDirection::SouthEast,
+            egui::CursorIcon::ResizeNwSe,
+            egui::Rect::from_min_max(
+                egui::pos2(screen.right() - corner, screen.bottom() - corner),
+                egui::pos2(screen.right(), screen.bottom()),
+            ),
+        ),
+        (
+            "south_west",
+            egui::viewport::ResizeDirection::SouthWest,
+            egui::CursorIcon::ResizeNeSw,
+            egui::Rect::from_min_max(
+                egui::pos2(screen.left(), screen.bottom() - corner),
+                egui::pos2(screen.left() + corner, screen.bottom()),
+            ),
+        ),
+    ];
+    let outline = ctx.layer_painter(egui::LayerId::new(
+        egui::Order::Foreground,
+        egui::Id::new("window_resize_outline"),
+    ));
+    outline.rect_stroke(
+        screen.shrink(1.0),
+        Rounding::ZERO,
+        Stroke::new(1.6_f32, pal().accent_light),
+    );
+
+    for (id, direction, cursor, rect) in zones {
+        egui::Area::new(egui::Id::new(("window_resize_edge", id)))
+            .fixed_pos(rect.min)
+            .order(egui::Order::Foreground)
+            .movable(false)
+            .show(ctx, |ui| {
+                let (hit_rect, response) = ui.allocate_exact_size(rect.size(), Sense::drag());
+                let hover = ctx.animate_bool_with_time(
+                    response.id,
+                    response.hovered(),
+                    ctx.style().animation_time,
+                );
+                ui.painter().rect_filled(
+                    hit_rect,
+                    Rounding::ZERO,
+                    donate::mix(pal().bg, pal().accent, hover * 0.36),
+                );
+                let response = response
+                    .on_hover_cursor(cursor)
+                    .on_hover_text("Изменить размер окна");
+                if response.drag_started() {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(direction));
+                }
+            });
+    }
+}
+
 fn format_duration(seconds: u64) -> String {
     let hours = seconds / 3600;
     let minutes = (seconds % 3600) / 60;
@@ -544,11 +753,6 @@ fn nav_button(
     height: f32,
 ) -> egui::Response {
     let text_color = if active { Color32::WHITE } else { pal().dim };
-    let fill = if active {
-        donate::mix(pal().card, pal().accent, 0.27)
-    } else {
-        pal().card
-    };
     let response = ui.add_sized(
         [width, height],
         egui::Button::new(
@@ -557,12 +761,7 @@ fn nav_button(
                 .strong()
                 .color(text_color),
         )
-        .fill(fill)
-        .stroke(if active {
-            Stroke::new(1.0_f32, donate::mix(pal().accent, pal().card, 0.35))
-        } else {
-            Stroke::NONE
-        })
+        .selected(active)
         .rounding(8.0),
     );
     let center = response.rect.left_center() + vec2(20.0, 0.0);
@@ -1032,7 +1231,7 @@ impl App {
         } else {
             pal().accent_light
         }))
-        .fill(if capturing { pal().accent } else { pal().card });
+        .selected(capturing);
         if ui.add(btn).clicked() {
             self.capture = if capturing { None } else { Some(target) };
             self.capture_msg.clear();
@@ -1093,9 +1292,6 @@ impl App {
                     ("Остановлено", pal().dim)
                 };
                 status_dot(ui, color, status, true);
-                if self.show_winter_decorations() {
-                    ui.label(RichText::new("❄  ✦  ❄").small().color(pal().accent_light));
-                }
             });
         });
         ui.add_space(14.0);
@@ -1264,8 +1460,14 @@ impl App {
         let content = bar.shrink2(vec2(8.0, 4.0));
         ui.scope_builder(egui::UiBuilder::new().max_rect(content), |ui| {
             ui.horizontal(|ui| {
-                let title_width = (ui.available_width() - 164.0).max(100.0);
+                ui.spacing_mut().item_spacing.x = 7.0;
+                let control_size = vec2(36.0, 30.0);
+                let title_width = (ui.available_width()
+                    - control_size.x * 3.0
+                    - ui.spacing().item_spacing.x * 3.0)
+                    .max(100.0);
                 let title = ui.allocate_response(vec2(title_width, 30.0), Sense::click_and_drag());
+                let title = title.on_hover_cursor(egui::CursorIcon::Grab);
                 let painter = ui.painter();
                 painter.text(
                     title.rect.left_center() + vec2(2.0, 0.0),
@@ -1275,21 +1477,13 @@ impl App {
                     pal().accent_light,
                 );
                 if self.show_winter_decorations() {
-                    painter.text(
-                        title.rect.right_center() - vec2(22.0, 0.0),
-                        egui::Align2::RIGHT_CENTER,
-                        "❄",
-                        egui::FontId::proportional(16.0),
-                        pal().accent_light,
-                    );
+                    paint_snowflake(painter, title.rect.right_center() - vec2(12.0, 0.0));
                 }
                 if title.drag_started() {
                     ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
                 }
 
-                if ui
-                    .add_sized(vec2(34.0, 28.0), egui::Button::new("—"))
-                    .clicked()
+                if titlebar_control(ui, control_size, "Свернуть", TitlebarIcon::Minimize).clicked()
                 {
                     ui.ctx()
                         .send_viewport_cmd(egui::ViewportCommand::Minimized(true));
@@ -1297,17 +1491,21 @@ impl App {
                 let maximized = ui
                     .ctx()
                     .input(|input| input.viewport().maximized.unwrap_or(false));
-                let toggle = if maximized { "❐" } else { "□" };
-                if ui
-                    .add_sized(vec2(34.0, 28.0), egui::Button::new(toggle))
-                    .clicked()
-                {
+                let icon = if maximized {
+                    TitlebarIcon::Restore
+                } else {
+                    TitlebarIcon::Maximize
+                };
+                let label = if maximized {
+                    "Восстановить"
+                } else {
+                    "Развернуть"
+                };
+                if titlebar_control(ui, control_size, label, icon).clicked() {
                     ui.ctx()
                         .send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
                 }
-                if ui
-                    .add_sized(vec2(34.0, 28.0), egui::Button::new("×"))
-                    .clicked()
+                if titlebar_control(ui, control_size, "Закрыть", TitlebarIcon::Close).clicked()
                 {
                     ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
                 }
@@ -1934,24 +2132,24 @@ impl App {
         let capturing = self.capture == Some(Target::Sound(i));
         let (rect, resp) = ui.allocate_exact_size(vec2(w, 60.0), Sense::click());
         let p = pal();
+        let hover =
+            ui.ctx()
+                .animate_bool_with_time(resp.id, resp.hovered(), ui.style().animation_time);
         let fill = if playing {
             p.accent.linear_multiply(0.35)
-        } else if resp.hovered() {
-            pal().border
         } else {
-            pal().card
+            donate::mix(p.card, p.accent, hover * 0.18)
         };
-        let border = if capturing {
-            YELLOW
-        } else if playing {
-            p.accent_light
+        let border = if capturing { YELLOW } else { p.accent_light };
+        let border_width = if playing || capturing {
+            1.8
         } else {
-            p.border
+            1.25 + hover * 0.55
         };
         {
             let painter = ui.painter();
             painter.rect_filled(rect, 10.0, fill);
-            painter.rect_stroke(rect, 10.0, Stroke::new(1.5_f32, border));
+            painter.rect_stroke(rect, 10.0, Stroke::new(border_width, border));
             let clip = painter.with_clip_rect(rect.shrink2(vec2(6.0, 3.0)));
             clip.text(
                 rect.left_top() + vec2(9.0, 5.0),
@@ -1996,9 +2194,11 @@ impl App {
         } else {
             &group
         };
-        let resp = resp.on_hover_text(format!(
-            "{name}\n{path}\nГруппа: {group}\nПравый клик — настройки звука"
-        ));
+        let resp = resp
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text(format!(
+                "{name}\n{path}\nГруппа: {group}\nПравый клик — настройки звука"
+            ));
         let toggle = resp.clicked();
         resp.context_menu(|ui| self.sound_menu(ui, i));
         if percent_control(
@@ -2243,7 +2443,7 @@ impl App {
                     let btn = egui::Button::new(
                         RichText::new(format!("{}. {}", i + 1, title)).color(text_col),
                     )
-                    .fill(if is_sel { pal().accent } else { pal().card })
+                    .selected(is_sel)
                     .rounding(8.0);
                     ui.horizontal(|ui| {
                         dot(ui, col, filled);
@@ -2617,9 +2817,13 @@ impl App {
                     card(ui, "DonateX", |ui| {
                         if let Some(tex) = &self.tex_donate_qr {
                             let size = ui.available_width().min(184.0);
-                            if ui.add(egui::Image::from_texture((tex.id(), tex.size_vec2()))
-                                .fit_to_exact_size(vec2(size, size)).sense(Sense::click()))
-                                .on_hover_text("Открыть DonateX").on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
+                            if clickable_image(
+                                ui,
+                                egui::Image::from_texture((tex.id(), tex.size_vec2()))
+                                    .fit_to_exact_size(vec2(size, size)),
+                                "Открыть DonateX",
+                            )
+                            .clicked()
                             {
                                 open(donate::DONATE_URL);
                             }
@@ -2655,9 +2859,14 @@ impl App {
                             if let Some(Some(tex)) = self.tex_platforms.get(i) {
                                 let size = tex.size_vec2();
                                 let width = (116.0 * size.x / size.y).min(ui.available_width());
-                                if ui.add(egui::Image::from_texture((tex.id(), size))
-                                    .fit_to_exact_size(vec2(width, width * size.y / size.x)).sense(Sense::click()))
-                                    .on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
+                                if clickable_image(
+                                    ui,
+                                    egui::Image::from_texture((tex.id(), size)).fit_to_exact_size(
+                                        vec2(width, width * size.y / size.x),
+                                    ),
+                                    "Открыть страницу",
+                                )
+                                .clicked()
                                 {
                                     open(platform.url);
                                 }
@@ -2750,28 +2959,27 @@ impl App {
                 for (id, name) in &ids {
                     let active = *id == self.cfg.voice_active;
                     let (rect, resp) = ui.allocate_exact_size(vec2(118.0, 38.0), Sense::click());
+                    let hover = ui.ctx().animate_bool_with_time(
+                        resp.id,
+                        resp.hovered(),
+                        ui.style().animation_time,
+                    );
                     let fill = if active {
                         if enabled {
                             pal().accent
                         } else {
                             pal().accent.linear_multiply(0.45)
                         }
-                    } else if resp.hovered() {
-                        pal().border
                     } else {
-                        pal().card
+                        donate::mix(pal().card, pal().accent, hover * 0.2)
                     };
                     ui.painter().rect_filled(rect, 10.0, fill);
                     ui.painter().rect_stroke(
                         rect,
                         10.0,
                         Stroke::new(
-                            1.0_f32,
-                            if active {
-                                pal().accent_light
-                            } else {
-                                pal().border
-                            },
+                            if active { 1.8 } else { 1.2 + hover * 0.6 },
+                            pal().accent_light,
                         ),
                     );
                     ui.painter().text(
@@ -2788,8 +2996,12 @@ impl App {
                             GREEN,
                         );
                     }
+                    resp.widget_info(|| {
+                        egui::WidgetInfo::labeled(egui::WidgetType::Button, true, name)
+                    });
                     if resp
                         .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text(format!("Выбрать голос «{name}»"))
                         .clicked()
                     {
                         self.cfg.voice_active = id.clone();
@@ -3057,8 +3269,13 @@ impl App {
             "Выход · виртуальный кабель",
             |ui| {
                 ui.horizontal(|ui| {
-                    ui.label("Имя содержит:");
-                    ui.add(TextEdit::singleline(&mut self.cfg.output).desired_width(190.0));
+                    ui.label("Часть названия:");
+                    ui.add(
+                        TextEdit::singleline(&mut self.cfg.output)
+                            .hint_text("выходное устройство")
+                            .desired_width(190.0),
+                    )
+                    .on_hover_text("Показывать устройства, в названии которых есть этот текст");
                     egui::ComboBox::from_id_salt("out_pick")
                         .selected_text("Выбрать…")
                         .show_ui(ui, |ui| {
@@ -3087,7 +3304,7 @@ impl App {
                     "Слышать итоговый микс в этом устройстве",
                 );
                 ui.horizontal(|ui| {
-                    ui.label("Устройство:");
+                    ui.label("Устройство для прослушивания:");
                     ui.add(TextEdit::singleline(&mut self.cfg.monitor_device).desired_width(190.0));
                     egui::ComboBox::from_id_salt("mon_pick")
                         .selected_text("Выбрать…")
@@ -3151,25 +3368,41 @@ impl App {
                     visible_checkbox(
                         ui,
                         &mut self.cfg.native_window_frame,
-                        "Использовать рамку Windows",
+                        "Использовать стандартную рамку Windows",
+                    );
+                    ui.label(
+                        RichText::new("Системные кнопки и границы окна вместо рамки Voice Mixer.")
+                            .small()
+                            .color(pal().dim),
                     );
                     ui.separator();
                     fonts::picker(ui, &mut self.cfg.interface_font);
                     ui.separator();
-                    ui.label("Тема оформления");
+                    ui.label(
+                        RichText::new("Тема оформления")
+                            .strong()
+                            .color(pal().accent_light),
+                    );
                     ui.horizontal_wrapped(|ui| {
                         for (name, p) in THEMES.iter() {
                             let sel = self.cfg.theme == *name;
                             let (rect, resp) =
                                 ui.allocate_exact_size(vec2(112.0, 34.0), Sense::click());
+                            let hover = ui.ctx().animate_bool_with_time(
+                                resp.id,
+                                resp.hovered(),
+                                ui.style().animation_time,
+                            );
                             let painter = ui.painter();
-                            painter.rect_filled(rect, 8.0, p.card);
+                            let fill =
+                                donate::mix(p.card, p.accent, if sel { 0.24 } else { hover * 0.2 });
+                            painter.rect_filled(rect, 8.0, fill);
                             painter.rect_stroke(
                                 rect,
                                 8.0,
                                 Stroke::new(
-                                    if sel { 2.0_f32 } else { 1.0_f32 },
-                                    if sel { p.accent_light } else { p.border },
+                                    if sel { 2.0_f32 } else { 1.2 + hover * 0.6 },
+                                    p.accent_light,
                                 ),
                             );
                             painter.circle_filled(
@@ -3184,7 +3417,13 @@ impl App {
                                 egui::FontId::proportional(14.0),
                                 Color32::WHITE,
                             );
-                            if resp.clicked() {
+                            resp.widget_info(|| {
+                                egui::WidgetInfo::labeled(egui::WidgetType::Button, true, *name)
+                            });
+                            let response = resp
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .on_hover_text(format!("Выбрать тему «{name}»"));
+                            if response.clicked() {
                                 self.cfg.theme = name.to_string();
                             }
                         }
@@ -3196,8 +3435,7 @@ impl App {
         card(ui, "Профили и конфиги", |ui| {
             ui.label(
                 RichText::new(
-                    "Профиль — сохранённый набор всех настроек: микрофоны, приложения, звуки, бинды, тема. \
-                     Конфиг можно экспортировать в файл и поделиться им.",
+                    "Профиль хранит настройки устройств, звуков, биндов и темы. Экспортируйте конфиг, чтобы перенести его на другой компьютер.",
                 )
                 .small()
                 .color(pal().dim),
@@ -3297,10 +3535,10 @@ impl App {
         card(ui, "Диагностика", |ui| {
             let (ws, private) = proc_mem_mb();
             ui.label(format!(
-                "Память процесса: {ws} МБ, из них приватная {private} МБ"
+                "Память Voice Mixer: {ws} МБ (приватная: {private} МБ)"
             ));
             ui.label(format!(
-                "Кэш звуков Soundpad: {:.0} МБ из {} МБ",
+                "Кэш Soundpad: {:.0} МБ из {} МБ",
                 self.shared.pad.cache_bytes() as f64 / 1_048_576.0,
                 192
             ));
@@ -3313,14 +3551,18 @@ impl App {
                 }
             });
             ui.label(
-                RichText::new("Приватная память показывает реальное потребление. Если она постоянно растёт, создайте Issue на GitHub.")
+                RichText::new("Приватная память — объём, занятый только Voice Mixer. Если он постоянно растёт, создайте обращение на GitHub.")
                     .small()
                     .color(pal().dim),
             );
         });
 
         card(ui, "Обновления", |ui| {
-            ui.label(format!("Текущая версия: {}", update::CURRENT));
+            ui.label(
+                RichText::new(format!("Текущая версия: {}", update::CURRENT))
+                    .small()
+                    .color(pal().dim),
+            );
             let status = match self.upd.get() {
                 update::State::Idle => "Ещё не проверялось".to_string(),
                 update::State::Checking => "Проверка…".to_string(),
@@ -3337,7 +3579,7 @@ impl App {
                 update::State::Ready(v) => format!("Версия {v} установлена, нужен перезапуск"),
                 update::State::Error(e) => format!("Ошибка: {e}"),
             };
-            ui.label(RichText::new(status).color(pal().accent_light));
+            ui.label(RichText::new(status).strong().color(pal().accent_light));
             if ui.button("Проверить сейчас").clicked() {
                 self.upd_dismissed.clear();
                 self.upd_msg.clear();
@@ -3355,7 +3597,7 @@ impl App {
                 "Проверять обновления при запуске и раз в 6 часов",
             );
             ui.horizontal(|ui| {
-                ui.label("Установка");
+                ui.label(RichText::new("Установка").strong());
                 let sel = if self.cfg.update_mode == "auto" {
                     "автоматически"
                 } else {
@@ -3378,9 +3620,7 @@ impl App {
             });
             ui.label(
                 RichText::new(
-                    "Проверка обращается к GitHub и скачивает только voice-mixer.exe из релизов этого проекта. \
-                     Файл проверяется по контрольной сумме SHA-256, старая версия остаётся до перезапуска. \
-                     Автоматическая установка работает только если у релиза есть контрольная сумма.",
+                    "Voice Mixer загружает EXE из релизов проекта на GitHub и проверяет его по SHA-256. Новая версия заменит текущую после перезапуска. Для автоматической установки у релиза должна быть контрольная сумма.",
                 )
                 .small()
                 .color(pal().dim),
@@ -3389,12 +3629,12 @@ impl App {
 
         // ── Настройки ──
         card(ui, "Настройки", |ui| {
-            if ui
-                .checkbox(
-                    &mut self.autostart,
-                    "Запускать вместе с Windows (свёрнутым в трей)",
-                )
-                .changed()
+            if visible_checkbox(
+                ui,
+                &mut self.autostart,
+                "Запускать вместе с Windows (свёрнутым в трей)",
+            )
+            .changed()
             {
                 self.autostart_error = set_autostart(self.autostart)
                     .err()
@@ -3409,7 +3649,7 @@ impl App {
             visible_checkbox(
                 ui,
                 &mut self.cfg.tray_on_close,
-                "Закрытие окна сворачивает в трей",
+                "Кнопка закрытия сворачивает программу в трей",
             );
             ui.label(
                 RichText::new("Конфиг: %APPDATA%\\VoiceMixer\\config.toml")
@@ -3556,6 +3796,9 @@ impl eframe::App for App {
                     });
                 });
             self.paint_window_motion(ctx);
+            if custom_titlebar_enabled(self.cfg.native_window_frame) {
+                window_resize_edges(ctx);
+            }
         }
         // Изменения сравниваются с копией, сохранённой после прошлого изменения (а не с клоном на каждый кадр).
         // Так замечаются и правки до построения интерфейса: перетащенные файлы, назначение бинда.
@@ -4174,18 +4417,22 @@ fn mute_button(ui: &mut egui::Ui, muted: bool, mic: bool) -> bool {
 
 fn icon_btn(ui: &mut egui::Ui, ic: Ic) -> bool {
     let (rect, resp) = ui.allocate_exact_size(vec2(28.0, 22.0), Sense::click());
-    let bg = if resp.hovered() {
-        pal().border
-    } else {
-        pal().card
-    };
+    let hover = ui
+        .ctx()
+        .animate_bool_with_time(resp.id, resp.hovered(), ui.style().animation_time);
+    let bg = donate::mix(pal().card, pal().accent, hover * 0.24);
     let p = ui.painter();
     p.rect_filled(rect, 6.0, bg);
+    p.rect_stroke(
+        rect,
+        6.0,
+        Stroke::new(1.2 + hover * 0.6, pal().accent_light),
+    );
     let c = rect.center();
-    let col = if matches!(ic, Ic::Close) && resp.hovered() {
-        RED
+    let col = if matches!(ic, Ic::Close) {
+        donate::mix(pal().dim, RED, hover)
     } else {
-        Color32::LIGHT_GRAY
+        donate::mix(pal().dim, Color32::WHITE, hover)
     };
     let st = Stroke::new(1.6_f32, col);
     match ic {
@@ -4202,7 +4449,31 @@ fn icon_btn(ui: &mut egui::Ui, ic: Ic) -> bool {
             p.line_segment([c + vec2(-3.5, 3.5), c + vec2(3.5, -3.5)], st);
         }
     }
-    resp.clicked()
+    let label = match ic {
+        Ic::Up => "Переместить выше",
+        Ic::Down => "Переместить ниже",
+        Ic::Close => "Удалить",
+    };
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(label)
+        .clicked()
+}
+
+fn clickable_image(ui: &mut egui::Ui, image: egui::Image, label: &'static str) -> egui::Response {
+    let response = ui.add(image.sense(Sense::click()));
+    let hover =
+        ui.ctx()
+            .animate_bool_with_time(response.id, response.hovered(), ui.style().animation_time);
+    ui.painter().rect_stroke(
+        response.rect,
+        5.0,
+        Stroke::new(1.2 + hover * 0.6, pal().accent_light),
+    );
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
+    response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(label)
 }
 
 fn status_dot(ui: &mut egui::Ui, color: Color32, text: &str, filled: bool) {
@@ -4240,16 +4511,19 @@ fn visible_checkbox(
     label: impl Into<egui::WidgetText>,
 ) -> egui::Response {
     ui.scope(|ui| {
+        let label = label.into().strong();
         let p = pal();
         ui.spacing_mut().icon_width = 18.0;
         ui.spacing_mut().icon_spacing = 8.0;
         let widgets = &mut ui.style_mut().visuals.widgets;
-        for visuals in [&mut widgets.inactive, &mut widgets.hovered] {
-            visuals.bg_fill = p.bg;
-            visuals.bg_stroke = Stroke::new(1.5_f32, p.accent_light);
-            visuals.fg_stroke = Stroke::new(2.0_f32, Color32::WHITE);
-            visuals.rounding = Rounding::same(5.0);
-        }
+        widgets.inactive.bg_fill = p.bg;
+        widgets.inactive.bg_stroke = Stroke::new(1.5_f32, p.accent_light);
+        widgets.inactive.fg_stroke = Stroke::new(2.0_f32, Color32::WHITE);
+        widgets.inactive.rounding = Rounding::same(5.0);
+        widgets.hovered.bg_fill = donate::mix(p.bg, p.accent, 0.22);
+        widgets.hovered.bg_stroke = Stroke::new(1.9_f32, p.accent_light);
+        widgets.hovered.fg_stroke = Stroke::new(2.0_f32, Color32::WHITE);
+        widgets.hovered.rounding = Rounding::same(5.0);
         widgets.active.bg_fill = p.accent;
         widgets.active.bg_stroke = Stroke::new(1.6_f32, p.accent_light);
         widgets.active.fg_stroke = Stroke::new(2.0_f32, Color32::WHITE);
@@ -4268,15 +4542,22 @@ fn apply_style(ctx: &egui::Context) {
     v.panel_fill = pal().bg;
     v.window_fill = pal().card;
     v.extreme_bg_color = pal().bg;
+    v.hyperlink_color = pal().accent_light;
     v.selection.bg_fill = pal().accent;
     let base = pal().card;
-    let hover = donate::mix(base, pal().accent, 0.18);
+    let hover = donate::mix(base, pal().accent, 0.26);
     v.widgets.inactive.bg_fill = base;
+    v.widgets.inactive.bg_stroke = Stroke::new(1.25_f32, pal().accent_light);
+    v.widgets.inactive.fg_stroke = Stroke::new(1.6_f32, pal().accent_light);
     v.slider_trailing_fill = true;
     v.widgets.inactive.weak_bg_fill = base;
     v.widgets.hovered.bg_fill = hover;
+    v.widgets.hovered.bg_stroke = Stroke::new(1.9_f32, pal().accent_light);
+    v.widgets.hovered.fg_stroke = Stroke::new(1.9_f32, Color32::WHITE);
     v.widgets.hovered.weak_bg_fill = hover;
     v.widgets.active.bg_fill = pal().accent;
+    v.widgets.active.bg_stroke = Stroke::new(2.0_f32, pal().accent_light);
+    v.widgets.active.fg_stroke = Stroke::new(2.0_f32, Color32::WHITE);
     v.widgets.active.weak_bg_fill = pal().accent;
     for w in [
         &mut v.widgets.noninteractive,
@@ -4288,6 +4569,7 @@ fn apply_style(ctx: &egui::Context) {
     }
     ctx.set_visuals(v);
     ctx.style_mut(|s| {
+        s.animation_time = 0.18;
         s.spacing.item_spacing = vec2(12.0, 10.0);
         s.spacing.slider_width = 136.0;
         s.spacing.slider_rail_height = 6.0;

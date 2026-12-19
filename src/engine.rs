@@ -15,6 +15,60 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use sysinfo::{Pid, ProcessesToUpdate, System};
 
+#[cfg(test)]
+mod usage_tests {
+    use super::*;
+
+    #[test]
+    fn voice_time_counts_only_while_voice_fx_runs() {
+        let mut usage = VoiceUsageClock::default();
+        assert_eq!(usage.add_processed_frames(48_000, 48_000), None);
+        usage.select_voice(Some("robot".into()));
+        assert_eq!(usage.add_processed_frames(24_000, 48_000), None);
+        assert_eq!(
+            usage.add_processed_frames(24_000, 48_000),
+            Some(("robot".into(), 1))
+        );
+        usage.select_voice(None);
+        assert_eq!(usage.add_processed_frames(48_000, 48_000), None);
+    }
+
+    #[test]
+    fn voice_switch_discards_partial_time_from_previous_preset() {
+        let mut usage = VoiceUsageClock::default();
+        usage.select_voice(Some("robot".into()));
+        usage.add_processed_frames(24_000, 48_000);
+        usage.select_voice(Some("ghost".into()));
+        assert_eq!(usage.add_processed_frames(24_000, 48_000), None);
+    }
+}
+
+#[derive(Default)]
+struct VoiceUsageClock {
+    voice_id: Option<String>,
+    pending_frames: usize,
+}
+
+impl VoiceUsageClock {
+    fn select_voice(&mut self, voice_id: Option<String>) {
+        if self.voice_id != voice_id {
+            self.voice_id = voice_id;
+            self.pending_frames = 0;
+        }
+    }
+
+    fn add_processed_frames(&mut self, frames: usize, sample_rate: usize) -> Option<(String, u64)> {
+        let voice_id = self.voice_id.as_ref()?;
+        if sample_rate == 0 {
+            return None;
+        }
+        self.pending_frames = self.pending_frames.saturating_add(frames);
+        let seconds = self.pending_frames / sample_rate;
+        self.pending_frames %= sample_rate;
+        (seconds > 0).then(|| (voice_id.clone(), seconds as u64))
+    }
+}
+
 /// Запас на джиттер, одинаковый для всех источников (относительная задержка не меняется).
 const JITTER_MS: f32 = 20.0;
 /// Максимум накопленного звука в буфере источника (в сэмплах, ~2 с при 48 кГц стерео).
@@ -277,16 +331,31 @@ pub struct Shared {
     pub info: Mutex<Info>,
     pub out_peak: AtomicU32,
     pub pad: Arc<crate::soundpad::Pad>,
+    pub stats: Option<Arc<crate::year_stats::StatsRecorder>>,
+    pub season_clock: Arc<crate::seasonal_time::SeasonClock>,
 }
 
 impl Shared {
+    #[cfg(test)]
     pub fn new() -> Arc<Self> {
+        Self::new_with_services(
+            None,
+            Arc::new(crate::seasonal_time::SeasonClock::local_only()),
+        )
+    }
+
+    pub fn new_with_services(
+        stats: Option<Arc<crate::year_stats::StatsRecorder>>,
+        season_clock: Arc<crate::seasonal_time::SeasonClock>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             mic: Source::new(),
             apps: Mutex::new(Vec::new()),
             info: Mutex::new(Info::default()),
             out_peak: AtomicU32::new(0),
-            pad: crate::soundpad::Pad::new(),
+            pad: crate::soundpad::Pad::new_with_services(stats.clone(), season_clock.clone()),
+            stats,
+            season_clock,
         })
     }
     pub fn out_level(&self) -> f32 {
@@ -600,6 +669,8 @@ fn build_in<T>(
     out_rate: u32,
     src: Arc<Source>,
     err: Arc<AtomicBool>,
+    stats: Option<Arc<crate::year_stats::StatsRecorder>>,
+    season_clock: Arc<crate::seasonal_time::SeasonClock>,
 ) -> Result<Stream, cpal::BuildStreamError>
 where
     T: SizedSample,
@@ -618,10 +689,13 @@ where
     let mut voice_fx = VoiceFx::new();
     let mut voice_ver_seen = src.voice_ver.load(Relaxed);
     let mut voice_on = false;
+    let mut voice_usage = VoiceUsageClock::default();
     if let Some(v) = src.voice.lock().unwrap().as_ref() {
         voice_fx.update(v);
         voice_on = true;
+        voice_usage.select_voice(Some(v.id.clone()));
     }
+    let voice_sample_rate = cfg.sample_rate.0 as usize;
     // Выделяем типичный запас до запуска callback, чтобы не аллоцировать
     // на каждом аудиобуфере.
     let scratch = |rate: u32| Vec::<f32>::with_capacity(rate as usize / 5 + DN_FRAME * 2);
@@ -655,6 +729,8 @@ where
                     voice_fx.update(v);
                 }
                 voice_on = voice.is_some();
+                let next_voice_id = voice.as_ref().map(|voice| voice.id.clone());
+                voice_usage.select_voice(next_voice_id);
             }
 
             stereo.clear();
@@ -722,6 +798,17 @@ where
             src.comp_gr.store(dsp.gr_db.to_bits(), Relaxed);
             if voice_on {
                 voice_fx.process(&mut proc);
+                if let Some(stats) = stats.as_ref() {
+                    if let Some((id, seconds)) =
+                        voice_usage.add_processed_frames(data.len() / ch, voice_sample_rate)
+                    {
+                        stats.record_voice_processed(
+                            id,
+                            seconds,
+                            season_clock.current_moment().year,
+                        );
+                    }
+                }
             }
 
             out.clear();
@@ -823,6 +910,10 @@ impl Engine {
     }
 
     fn apply(&mut self, cfg: Config) {
+        let previous_voice_id = self
+            .cfg
+            .voice_enabled
+            .then(|| self.cfg.voice_active.clone());
         self.shared.pad.set_master(cfg.pad_volume);
         let voice = if cfg.voice_enabled {
             cfg.voices
@@ -832,6 +923,16 @@ impl Engine {
         } else {
             None
         };
+        if let Some(active_voice) = voice.as_ref() {
+            if previous_voice_id.as_deref() != Some(active_voice.id.as_str()) {
+                if let Some(stats) = self.shared.stats.as_ref() {
+                    stats.record_voice_activated(
+                        active_voice.id.clone(),
+                        self.shared.season_clock.current_moment().year,
+                    );
+                }
+            }
+        }
         self.shared.mic.set_voice(voice);
 
         self.apps
@@ -1146,6 +1247,8 @@ impl Engine {
                         out_rate,
                         self.shared.mic.clone(),
                         self.mic_err.clone(),
+                        self.shared.stats.clone(),
+                        self.shared.season_clock.clone(),
                     ) {
                         Ok(m) => {
                             *self.shared.mic.status.lock().unwrap() =
@@ -1216,14 +1319,40 @@ fn start_mic(
     out_rate: u32,
     src: Arc<Source>,
     err: Arc<AtomicBool>,
+    stats: Option<Arc<crate::year_stats::StatsRecorder>>,
+    season_clock: Arc<crate::seasonal_time::SeasonClock>,
 ) -> Result<MicRt, String> {
     let sup = dev.default_input_config().map_err(|e| e.to_string())?;
     let sc: StreamConfig = sup.config();
     let stream = match sup.sample_format() {
-        SampleFormat::F32 => build_in::<f32>(dev, &sc, out_rate, src, err),
-        SampleFormat::I16 => build_in::<i16>(dev, &sc, out_rate, src, err),
-        SampleFormat::I32 => build_in::<i32>(dev, &sc, out_rate, src, err),
-        SampleFormat::U16 => build_in::<u16>(dev, &sc, out_rate, src, err),
+        SampleFormat::F32 => build_in::<f32>(
+            dev,
+            &sc,
+            out_rate,
+            src,
+            err,
+            stats.clone(),
+            season_clock.clone(),
+        ),
+        SampleFormat::I16 => build_in::<i16>(
+            dev,
+            &sc,
+            out_rate,
+            src,
+            err,
+            stats.clone(),
+            season_clock.clone(),
+        ),
+        SampleFormat::I32 => build_in::<i32>(
+            dev,
+            &sc,
+            out_rate,
+            src,
+            err,
+            stats.clone(),
+            season_clock.clone(),
+        ),
+        SampleFormat::U16 => build_in::<u16>(dev, &sc, out_rate, src, err, stats, season_clock),
         other => return Err(format!("формат {other:?} не поддерживается")),
     }
     .map_err(|e| e.to_string())?;

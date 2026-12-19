@@ -5,11 +5,14 @@ mod donate;
 mod dsp;
 mod engine;
 mod fonts;
+mod github_star;
+mod seasonal_time;
 mod soundpad;
 #[cfg(windows)]
 mod start_menu;
 mod update;
 mod voice;
+mod year_stats;
 
 use config::{AppCfg, BindCfg, Config, MicCfg, SoundCfg};
 use eframe::egui::{
@@ -56,7 +59,7 @@ const fn pal_of(
     }
 }
 
-const THEMES: [(&str, Palette); 8] = [
+const THEMES: [(&str, Palette); 9] = [
     (
         "Фиолет",
         pal_of(
@@ -145,6 +148,17 @@ const THEMES: [(&str, Palette); 8] = [
             [151, 174, 207],
         ),
     ),
+    (
+        "Новый год",
+        pal_of(
+            [13, 29, 28],
+            [22, 43, 39],
+            [44, 77, 64],
+            [206, 62, 71],
+            [130, 220, 174],
+            [148, 177, 162],
+        ),
+    ),
 ];
 
 static PAL: RwLock<Palette> = RwLock::new(THEMES[0].1);
@@ -197,13 +211,16 @@ fn main() -> eframe::Result<()> {
     cfg.save();
     set_theme(&cfg.theme);
 
-    let shared = Shared::new();
+    let stats = year_stats::StatsRecorder::open().ok().map(Arc::new);
+    let season_clock = Arc::new(seasonal_time::SeasonClock::new());
+    let shared = Shared::new_with_services(stats, season_clock);
     let tx = engine::spawn(shared.clone(), cfg.clone());
 
     VISIBLE.store(!start_in_tray, Ordering::Relaxed);
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Voice Mixer")
+            .with_decorations(cfg.native_window_frame)
             .with_inner_size([1380.0, 900.0])
             .with_min_inner_size([760.0, 560.0])
             .with_icon(egui::IconData {
@@ -238,6 +255,7 @@ enum Tab {
     Pad,
     Binds,
     Settings,
+    Recap,
     Donate,
 }
 
@@ -469,6 +487,30 @@ fn is_fkey(name: &str) -> bool {
     name.len() > 1 && name.starts_with('F') && name[1..].chars().all(|c| c.is_ascii_digit())
 }
 
+fn custom_titlebar_enabled(native_frame: bool) -> bool {
+    !native_frame
+}
+
+fn format_duration(seconds: u64) -> String {
+    let hours = seconds / 3600;
+    let minutes = (seconds % 3600) / 60;
+    if hours > 0 {
+        format!("{hours} ч {minutes} мин")
+    } else {
+        format!("{minutes} мин")
+    }
+}
+
+fn recap_tab_visible(moment: seasonal_time::LocalMoment) -> bool {
+    seasonal_time::recap_year(moment).is_some()
+}
+
+fn collection_message(started: &str) -> String {
+    format!(
+        "Статистика собирается с {started} и хранится на этом устройстве. Звуковые данные и содержимое файлов не сохраняются."
+    )
+}
+
 fn navigation_items() -> [(Tab, &'static str); 6] {
     [
         (Tab::Mixer, "Микшер"),
@@ -488,6 +530,7 @@ fn tab_title(tab: Tab) -> &'static str {
         Tab::Pad => "Soundpad",
         Tab::Binds => "Бинды",
         Tab::Settings => "Настройки",
+        Tab::Recap => "Итоги года",
         Tab::Donate => "Поддержать",
     }
 }
@@ -598,9 +641,15 @@ fn play_cfg_sound(shared: &Shared, cfg: &Config, i: usize) {
             Some(false) => (false, true),
             None => (cfg.pad_exclusive, false),
         };
-        shared
-            .pad
-            .play(&s.path, s.volume, s.looped, exclusive, layer);
+        shared.pad.play(
+            &s.path,
+            s.id,
+            s.name.clone(),
+            s.volume,
+            s.looped,
+            exclusive,
+            layer,
+        );
     }
 }
 
@@ -682,6 +731,9 @@ struct App {
     profile_name: String,
     profiles: Vec<String>,
     io_msg: String,
+    season_clock: Arc<seasonal_time::SeasonClock>,
+    stats: Option<Arc<year_stats::StatsRecorder>>,
+    star_check: github_star::StarChecker,
 }
 
 #[derive(Clone, Copy)]
@@ -801,6 +853,8 @@ impl App {
     fn new_ui(cfg: Config, tx: Sender<Config>, shared: Arc<Shared>) -> Self {
         let cfg_prev = cfg.clone();
         let shared_cfg = Arc::new(Mutex::new(cfg.clone()));
+        let stats = shared.stats.clone();
+        let season_clock = shared.season_clock.clone();
         Self {
             cfg,
             tx,
@@ -849,6 +903,9 @@ impl App {
             profile_name: String::new(),
             profiles: Vec::new(),
             io_msg: String::new(),
+            season_clock,
+            stats,
+            star_check: github_star::StarChecker::new(),
         }
     }
 
@@ -1036,9 +1093,227 @@ impl App {
                     ("Остановлено", pal().dim)
                 };
                 status_dot(ui, color, status, true);
+                if self.show_winter_decorations() {
+                    ui.label(RichText::new("❄  ✦  ❄").small().color(pal().accent_light));
+                }
             });
         });
         ui.add_space(14.0);
+    }
+
+    fn show_winter_decorations(&self) -> bool {
+        self.cfg.theme == "Новый год"
+            && seasonal_time::is_winter_season(self.season_clock.current_moment())
+    }
+
+    fn recap_year(&self) -> Option<i32> {
+        let moment = self.season_clock.current_moment();
+        recap_tab_visible(moment)
+            .then(|| seasonal_time::recap_year(moment))
+            .flatten()
+    }
+
+    fn ui_year_recap(&mut self, ui: &mut egui::Ui) {
+        let Some(year) = self.recap_year() else {
+            card(ui, "Итоги года", |ui| {
+                ui.label("Итоги доступны с 30 декабря по 1 января.");
+            });
+            return;
+        };
+        let usage = self.stats.as_ref().map(|stats| stats.snapshot(year));
+        let started = self.stats.as_ref().map(|stats| stats.collection_started());
+
+        card(ui, &format!("Итоги {year}"), |ui| {
+            let source = match self.season_clock.source() {
+                seasonal_time::ClockSource::Online => "время сверено через интернет",
+                seasonal_time::ClockSource::Local => "используется время Windows",
+            };
+            ui.label(RichText::new(source).small().color(pal().dim));
+            if let Some(usage) = usage.as_ref() {
+                ui.label(
+                    RichText::new(format!("Воспроизведено звуков: {}", usage.sound_playbacks))
+                        .size(21.0)
+                        .strong(),
+                );
+                ui.add_space(8.0);
+
+                let mut voices = usage.voices.clone();
+                voices.sort_by(|left, right| {
+                    right
+                        .processed_seconds
+                        .cmp(&left.processed_seconds)
+                        .then_with(|| right.activations.cmp(&left.activations))
+                });
+                card(
+                    ui,
+                    "Чаще всего использованные голоса",
+                    |ui| {
+                        if voices.is_empty() {
+                            ui.label("Пока нет записей об активных голосах.");
+                        }
+                        for voice in voices.iter().take(5) {
+                            let name = self
+                                .cfg
+                                .voices
+                                .iter()
+                                .find(|preset| preset.id == voice.id)
+                                .map(|preset| preset.name.as_str())
+                                .unwrap_or(voice.id.as_str());
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(name).strong());
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    ui.label(format!("{} включений", voice.activations));
+                                    ui.label(format_duration(voice.processed_seconds));
+                                });
+                            });
+                        }
+                    },
+                );
+
+                let mut sounds = usage.sounds.clone();
+                sounds.sort_by(|left, right| right.playbacks.cmp(&left.playbacks));
+                card(ui, "Самые популярные звуки", |ui| {
+                    if sounds.is_empty() {
+                        ui.label("Пока нет воспроизведённых звуков.");
+                    }
+                    for sound in sounds.iter().take(5) {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(&sound.name).strong());
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.label(format!("{} раз", sound.playbacks));
+                            });
+                        });
+                    }
+                });
+                if let Some(started) = started {
+                    ui.label(
+                        RichText::new(collection_message(&started))
+                            .small()
+                            .color(pal().dim),
+                    );
+                }
+            } else {
+                ui.label("Локальная статистика недоступна для записи.");
+            }
+        });
+        self.ui_star_check(ui);
+    }
+
+    fn ui_star_check(&mut self, ui: &mut egui::Ui) {
+        card(ui, "Звезда GitHub", |ui| {
+            match self.star_check.state() {
+                github_star::StarCheckState::Idle => {
+                    ui.label("Проверьте, добавлена ли звезда с вашего GitHub-аккаунта.");
+                    if ui.button("Проверить звезду").clicked() {
+                        let _ = self.star_check.begin_check();
+                    }
+                }
+                github_star::StarCheckState::RequestingDeviceCode => {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label("Запрашиваю код авторизации у GitHub…");
+                    });
+                    if ui.button("Отменить").clicked() {
+                        self.star_check.cancel();
+                    }
+                }
+                github_star::StarCheckState::AwaitingAuthorization {
+                    user_code,
+                    verification_uri,
+                } => {
+                    ui.label("Откройте GitHub и введите код, чтобы подтвердить аккаунт.");
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(user_code).size(22.0).strong());
+                        ui.hyperlink_to("Открыть GitHub", verification_uri);
+                    });
+                    if ui.button("Отменить").clicked() {
+                        self.star_check.cancel();
+                    }
+                }
+                github_star::StarCheckState::Starred => {
+                    ui.label("Вы поставили звезду репозиторию Voice Mixer.");
+                    if ui.button("Проверить ещё раз").clicked() {
+                        let _ = self.star_check.begin_check();
+                    }
+                }
+                github_star::StarCheckState::NotStarred => {
+                    ui.label("На этом аккаунте звезда репозитория не найдена.");
+                    if ui.button("Проверить ещё раз").clicked() {
+                        let _ = self.star_check.begin_check();
+                    }
+                }
+                github_star::StarCheckState::Error(message) => {
+                    ui.label(RichText::new(message).color(RED));
+                    if ui.button("Попробовать снова").clicked() {
+                        let _ = self.star_check.begin_check();
+                    }
+                }
+            }
+        });
+    }
+
+    fn ui_window_titlebar(&mut self, ui: &mut egui::Ui) {
+        if !custom_titlebar_enabled(self.cfg.native_window_frame) {
+            return;
+        }
+
+        let (bar, _) = ui.allocate_exact_size(vec2(ui.available_width(), 38.0), Sense::hover());
+        let painter = ui.painter();
+        painter.rect_filled(bar, 6.0, pal().card);
+        painter.rect_stroke(bar, 6.0, Stroke::new(1.0_f32, pal().border));
+        let content = bar.shrink2(vec2(8.0, 4.0));
+        ui.scope_builder(egui::UiBuilder::new().max_rect(content), |ui| {
+            ui.horizontal(|ui| {
+                let title_width = (ui.available_width() - 164.0).max(100.0);
+                let title = ui.allocate_response(vec2(title_width, 30.0), Sense::click_and_drag());
+                let painter = ui.painter();
+                painter.text(
+                    title.rect.left_center() + vec2(2.0, 0.0),
+                    egui::Align2::LEFT_CENTER,
+                    "Voice Mixer",
+                    egui::FontId::proportional(14.0),
+                    pal().accent_light,
+                );
+                if self.show_winter_decorations() {
+                    painter.text(
+                        title.rect.right_center() - vec2(22.0, 0.0),
+                        egui::Align2::RIGHT_CENTER,
+                        "❄",
+                        egui::FontId::proportional(16.0),
+                        pal().accent_light,
+                    );
+                }
+                if title.drag_started() {
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                }
+
+                if ui
+                    .add_sized(vec2(34.0, 28.0), egui::Button::new("—"))
+                    .clicked()
+                {
+                    ui.ctx()
+                        .send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                }
+                let maximized = ui
+                    .ctx()
+                    .input(|input| input.viewport().maximized.unwrap_or(false));
+                let toggle = if maximized { "❐" } else { "□" };
+                if ui
+                    .add_sized(vec2(34.0, 28.0), egui::Button::new(toggle))
+                    .clicked()
+                {
+                    ui.ctx()
+                        .send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
+                }
+                if ui
+                    .add_sized(vec2(34.0, 28.0), egui::Button::new("×"))
+                    .clicked()
+                {
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            });
+        });
+        ui.add_space(6.0);
     }
 
     fn ui_navigation_row(&mut self, ui: &mut egui::Ui) {
@@ -1048,6 +1323,19 @@ impl App {
                 if response.clicked() {
                     self.tab = tab;
                 }
+            }
+            if self.recap_year().is_some()
+                && nav_button(
+                    ui,
+                    Tab::Recap,
+                    "Итоги года",
+                    self.tab == Tab::Recap,
+                    108.0,
+                    38.0,
+                )
+                .clicked()
+            {
+                self.tab = Tab::Recap;
             }
             self.handle_support_button(ui);
         });
@@ -1083,6 +1371,19 @@ impl App {
                     self.tab = tab;
                 }
                 ui.add_space(4.0);
+            }
+            if self.recap_year().is_some()
+                && nav_button(
+                    ui,
+                    Tab::Recap,
+                    "Итоги года",
+                    self.tab == Tab::Recap,
+                    ui.available_width(),
+                    42.0,
+                )
+                .clicked()
+            {
+                self.tab = Tab::Recap;
             }
             ui.add_space(8.0);
             self.handle_support_button(ui);
@@ -1120,6 +1421,7 @@ impl App {
             Tab::Pad => self.ui_pad(ui),
             Tab::Binds => self.ui_binds(ui),
             Tab::Settings => self.ui_settings(ui),
+            Tab::Recap => self.ui_year_recap(ui),
             Tab::Donate => self.ui_donate(ui),
         }
     }
@@ -2846,6 +3148,12 @@ impl App {
                 });
             } else {
                 card(ui, "Оформление", |ui| {
+                    visible_checkbox(
+                        ui,
+                        &mut self.cfg.native_window_frame,
+                        "Использовать рамку Windows",
+                    );
+                    ui.separator();
                     fonts::picker(ui, &mut self.cfg.interface_font);
                     ui.separator();
                     ui.label("Тема оформления");
@@ -3226,6 +3534,7 @@ impl eframe::App for App {
                         .inner_margin(egui::Margin::symmetric(page_margin, page_margin)),
                 )
                 .show(ctx, |ui| {
+                    self.ui_window_titlebar(ui);
                     egui::ScrollArea::vertical().show(ui, |ui| {
                         let inset = ((ui.available_width() - 1780.0) * 0.5).max(0.0);
                         egui::Frame::none()
@@ -3261,6 +3570,11 @@ impl eframe::App for App {
             if self.cfg.interface_font != self.cfg_prev.interface_font {
                 fonts::apply(ctx, &self.cfg.interface_font);
             }
+            if self.cfg.native_window_frame != self.cfg_prev.native_window_frame {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(
+                    self.cfg.native_window_frame,
+                ));
+            }
             if self.cfg.sounds != self.cfg_prev.sounds {
                 let paths: Vec<String> = self.cfg.sounds.iter().map(|s| s.path.clone()).collect();
                 self.shared.pad.retain_paths(&paths);
@@ -3294,6 +3608,12 @@ impl eframe::App for App {
             || self.tab == Tab::Donate
             || self.capture.is_some()
             || playing
+            || (self.tab == Tab::Recap
+                && matches!(
+                    self.star_check.state(),
+                    github_star::StarCheckState::RequestingDeviceCode
+                        | github_star::StarCheckState::AwaitingAuthorization { .. }
+                ))
         {
             60
         } else {
@@ -3784,6 +4104,12 @@ fn nav_icon(p: &egui::Painter, c: egui::Pos2, tab: Tab, color: Color32) {
                 let (x, y) = (a.cos(), a.sin());
                 line((x * 5.0, y * 5.0), (x * 7.5, y * 7.5));
             }
+        }
+        Tab::Recap => {
+            p.circle_stroke(c, 7.0, stroke);
+            line((-4.0, 3.0), (-1.0, -1.0));
+            line((-1.0, -1.0), (2.0, 1.0));
+            line((2.0, 1.0), (5.0, -4.0));
         }
         Tab::Donate => {}
     }
@@ -4432,6 +4758,7 @@ mod layout_tests {
                 Tab::Pad,
                 Tab::Binds,
                 Tab::Settings,
+                Tab::Recap,
                 Tab::Donate,
             ] {
                 let ctx = egui::Context::default();
@@ -4548,13 +4875,71 @@ mod layout_tests {
     }
 
     #[test]
-    fn themes_include_eight_distinct_palette_choices() {
-        assert_eq!(THEMES.len(), 8);
+    fn themes_include_nine_distinct_palette_choices() {
+        assert_eq!(THEMES.len(), 9);
         assert_eq!(THEMES[0].0, "Фиолет");
         assert_eq!(THEMES[6].0, "Янтарь");
         assert_eq!(THEMES[7].0, "Иней");
+        assert_eq!(THEMES[8].0, "Новый год");
         assert_ne!(THEMES[0].1.accent, THEMES[1].1.accent);
         assert_ne!(THEMES[0].1.accent, THEMES[6].1.accent);
+        assert_ne!(THEMES[0].1.accent, THEMES[8].1.accent);
+    }
+
+    #[test]
+    fn custom_titlebar_is_hidden_for_windows_frame() {
+        assert!(custom_titlebar_enabled(false));
+        assert!(!custom_titlebar_enabled(true));
+    }
+
+    #[test]
+    fn custom_titlebar_fits_the_minimum_window_width() {
+        let ctx = egui::Context::default();
+        apply_style(&ctx);
+        let (tx, _) = std::sync::mpsc::channel();
+        let mut app = App::new_ui(Config::default(), tx, Shared::new());
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    vec2(760.0, 600.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let right = ui.max_rect().right();
+                    app.ui_window_titlebar(ui);
+                    assert!(
+                        ui.min_rect().right() <= right + 1.0,
+                        "title bar right edge {} exceeded available edge {right}",
+                        ui.min_rect().right()
+                    );
+                });
+            },
+        );
+    }
+
+    #[test]
+    fn recap_button_uses_december_thirtieth_through_january_first() {
+        let at = |year, month, day| seasonal_time::LocalMoment {
+            year,
+            month,
+            day,
+            hour: 0,
+            minute: 0,
+        };
+        assert!(recap_tab_visible(at(2026, 12, 30)));
+        assert!(recap_tab_visible(at(2027, 1, 1)));
+        assert!(!recap_tab_visible(at(2027, 1, 2)));
+    }
+
+    #[test]
+    fn empty_recap_discloses_collection_start() {
+        assert_eq!(
+            collection_message("2026-12-19"),
+            "Статистика собирается с 2026-12-19 и хранится на этом устройстве. Звуковые данные и содержимое файлов не сохраняются."
+        );
     }
 
     #[test]

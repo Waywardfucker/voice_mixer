@@ -3,6 +3,8 @@
 //! в виде 16-битных отсчётов (вдвое компактнее f32).
 
 use crate::engine::Resampler;
+use crate::seasonal_time::SeasonClock;
+use crate::year_stats::StatsRecorder;
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
@@ -54,10 +56,20 @@ pub struct Pad {
     pub rate: AtomicU32,
     master: AtomicU32,
     pub status: Mutex<String>,
+    stats: Option<Arc<StatsRecorder>>,
+    season_clock: Arc<SeasonClock>,
 }
 
 impl Pad {
-    pub fn new() -> Arc<Self> {
+    #[cfg(test)]
+    pub fn new_with_stats(stats: Option<Arc<StatsRecorder>>) -> Arc<Self> {
+        Self::new_with_services(stats, Arc::new(SeasonClock::local_only()))
+    }
+
+    pub fn new_with_services(
+        stats: Option<Arc<StatsRecorder>>,
+        season_clock: Arc<SeasonClock>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             voices: Mutex::new(Vec::new()),
             cache: Mutex::new(HashMap::new()),
@@ -66,6 +78,8 @@ impl Pad {
             rate: AtomicU32::new(0),
             master: AtomicU32::new(1.0f32.to_bits()),
             status: Mutex::new(String::new()),
+            stats,
+            season_clock,
         })
     }
 
@@ -195,7 +209,17 @@ impl Pad {
         voices.retain(|v| v.looped || v.pos < v.data.len());
     }
 
-    fn start(&self, data: Pcm, path: &str, vol: f32, looped: bool, exclusive: bool, layer: bool) {
+    fn start(
+        &self,
+        data: Pcm,
+        id: u64,
+        name: &str,
+        path: &str,
+        vol: f32,
+        looped: bool,
+        exclusive: bool,
+        layer: bool,
+    ) {
         if data.is_empty() {
             return;
         }
@@ -214,6 +238,13 @@ impl Pad {
             path: path.to_string(),
             layer,
         });
+        if let Some(stats) = self.stats.as_ref() {
+            stats.record_sound_started(
+                id,
+                name.to_string(),
+                self.season_clock.current_moment().year,
+            );
+        }
     }
 
     /// Запустить звук. Зацикленный звук при повторном вызове останавливается.
@@ -221,6 +252,8 @@ impl Pad {
     pub fn play(
         self: &Arc<Self>,
         path: &str,
+        id: u64,
+        name: String,
         vol: f32,
         looped: bool,
         exclusive: bool,
@@ -237,7 +270,7 @@ impl Pad {
         }
         let key: Key = (path.to_string(), rate);
         if let Some(d) = self.cache_get(&key) {
-            self.start(d, path, vol, looped, exclusive, layer);
+            self.start(d, id, &name, path, vol, looped, exclusive, layer);
             return;
         }
         let me = self.clone();
@@ -259,7 +292,7 @@ impl Pad {
                     }
                 },
             };
-            me.start(data, &path, vol, looped, exclusive, layer);
+            me.start(data, id, &name, &path, vol, looped, exclusive, layer);
             me.status.lock().unwrap().clear();
         });
     }
@@ -305,6 +338,102 @@ fn short_name(path: &str) -> String {
         .and_then(|n| n.to_str())
         .unwrap_or(path)
         .to_string()
+}
+
+#[cfg(test)]
+mod stats_tests {
+    use super::*;
+    use chrono::Datelike;
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    fn stats_path() -> std::path::PathBuf {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir()
+            .join(format!("voice-mixer-pad-{}-{stamp}", std::process::id()))
+            .join("stats.json")
+    }
+
+    #[test]
+    fn successful_start_records_once() {
+        let path = stats_path();
+        let stats = Arc::new(StatsRecorder::open_at(path.clone()).unwrap());
+        let pad = Pad::new_with_stats(Some(Arc::clone(&stats)));
+        pad.start(
+            Arc::new(vec![0, 1]),
+            7,
+            "Клип",
+            "clip.wav",
+            1.0,
+            false,
+            false,
+            false,
+        );
+        stats.flush().unwrap();
+        let year = stats.snapshot(chrono::Local::now().year());
+        assert_eq!(year.sound_playbacks, 1);
+        drop(pad);
+        drop(stats);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn failed_decode_records_nothing() {
+        let path = stats_path();
+        let stats = Arc::new(StatsRecorder::open_at(path.clone()).unwrap());
+        let pad = Pad::new_with_stats(Some(Arc::clone(&stats)));
+        pad.rate.store(48_000, Relaxed);
+        pad.play(
+            "missing-voice-mixer-test-file.wav",
+            7,
+            "Не должен считаться".into(),
+            1.0,
+            false,
+            false,
+            false,
+        );
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while pad.status.lock().unwrap().is_empty() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!pad.status.lock().unwrap().is_empty());
+        stats.flush().unwrap();
+        assert_eq!(
+            stats.snapshot(chrono::Local::now().year()).sound_playbacks,
+            0
+        );
+        drop(pad);
+        drop(stats);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn loop_toggle_stop_does_not_record_another_playback() {
+        let path = stats_path();
+        let stats = Arc::new(StatsRecorder::open_at(path.clone()).unwrap());
+        let pad = Pad::new_with_stats(Some(Arc::clone(&stats)));
+        pad.start(
+            Arc::new(vec![0, 1]),
+            7,
+            "Клип",
+            "clip.wav",
+            1.0,
+            true,
+            false,
+            false,
+        );
+        pad.play("clip.wav", 7, "Клип".into(), 1.0, true, false, false);
+        stats.flush().unwrap();
+        assert_eq!(
+            stats.snapshot(chrono::Local::now().year()).sound_playbacks,
+            1
+        );
+        drop(pad);
+        drop(stats);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
 }
 
 /// Декодировать файл в стерео interleaved i16 на частоте `out_rate`.

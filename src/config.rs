@@ -551,6 +551,8 @@ pub struct Config {
     pub monitor_volume: f32,
     /// Название темы оформления
     pub theme: String,
+    /// Использовать системную рамку окна вместо встроенной тематической.
+    pub native_window_frame: bool,
     pub interface_font: String,
     /// Общая громкость Soundpad
     pub pad_volume: f32,
@@ -600,6 +602,7 @@ impl Default for Config {
             monitor_device: String::new(),
             monitor_volume: 0.7,
             theme: "Фиолет".into(),
+            native_window_frame: false,
             interface_font: String::new(),
             pad_volume: 1.0,
             pad_exclusive: false,
@@ -816,6 +819,17 @@ mod tests {
     #[test]
     fn built_in_voices_default_to_noise_off() {
         assert!(default_voices().iter().all(|voice| voice.noise_db == -90.0));
+    }
+
+    #[test]
+    fn default_uses_custom_window_frame() {
+        assert!(!Config::default().native_window_frame);
+    }
+
+    #[test]
+    fn old_config_defaults_to_custom_window_frame() {
+        let config = Config::from_toml_str("output = 'Line 2'").unwrap();
+        assert!(!config.native_window_frame);
     }
 
     #[test]

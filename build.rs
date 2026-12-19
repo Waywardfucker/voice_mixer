@@ -21,6 +21,11 @@ fn main() {
         res.set_icon(icon.as_deref().unwrap_or("docs/icon.ico"));
         res.set("ProductName", "Voice Mixer");
         res.set("FileDescription", "Voice Mixer");
+        res.set("OriginalFilename", "voice-mixer.exe");
+        let version = std::env::var("CARGO_PKG_VERSION").expect("Cargo package version is missing");
+        let windows_version = format!("{version}.0");
+        res.set("FileVersion", &windows_version);
+        res.set("ProductVersion", &windows_version);
         if let Err(e) = res.compile() {
             println!("cargo:warning=не удалось встроить иконку в exe: {e}");
         }

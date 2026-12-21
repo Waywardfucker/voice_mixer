@@ -56,9 +56,19 @@ pub struct StatsRecorder {
 
 impl StatsRecorder {
     pub fn open() -> io::Result<Self> {
+        #[cfg(windows)]
         let base = std::env::var_os("APPDATA")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("."));
+
+        #[cfg(target_os = "linux")]
+        let base = std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
+            .unwrap_or_else(|| PathBuf::from("."));
+
+        #[cfg(not(any(windows, target_os = "linux")))]
+        let base = PathBuf::from(".");
         Self::open_at(base.join("VoiceMixer").join("year_stats.json"))
     }
 

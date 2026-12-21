@@ -582,20 +582,9 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
-            output: "Line 2".into(),
+            output: default_output_name().into(),
             mics: vec![MicCfg::default()],
-            apps: vec![
-                AppCfg {
-                    label: "Яндекс Браузер".into(),
-                    exe: "browser.exe".into(),
-                    ..Default::default()
-                },
-                AppCfg {
-                    label: "Яндекс Музыка".into(),
-                    exe: "Яндекс Музыка.exe".into(),
-                    ..Default::default()
-                },
-            ],
+            apps: default_apps(),
             running: true,
             tray_on_close: true,
             monitor_on: false,
@@ -621,11 +610,58 @@ impl Default for Config {
     }
 }
 
+#[cfg(windows)]
+fn default_output_name() -> &'static str {
+    "Line 2"
+}
+
+#[cfg(target_os = "linux")]
+fn default_output_name() -> &'static str {
+    "voice_mixer"
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+fn default_output_name() -> &'static str {
+    ""
+}
+
+#[cfg(windows)]
+fn default_apps() -> Vec<AppCfg> {
+    vec![
+        AppCfg {
+            label: "Яндекс Браузер".into(),
+            exe: "browser.exe".into(),
+            ..Default::default()
+        },
+        AppCfg {
+            label: "Яндекс Музыка".into(),
+            exe: "Яндекс Музыка.exe".into(),
+            ..Default::default()
+        },
+    ]
+}
+
+#[cfg(not(windows))]
+fn default_apps() -> Vec<AppCfg> {
+    Vec::new()
+}
+
 impl Config {
     fn base_dir() -> PathBuf {
+        #[cfg(windows)]
         let base = std::env::var_os("APPDATA")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("."));
+
+        #[cfg(target_os = "linux")]
+        let base = std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
+            .unwrap_or_else(|| PathBuf::from("."));
+
+        #[cfg(not(any(windows, target_os = "linux")))]
+        let base = PathBuf::from(".");
+
         base.join("VoiceMixer")
     }
 
@@ -824,6 +860,14 @@ mod tests {
     #[test]
     fn default_uses_custom_window_frame() {
         assert!(!Config::default().native_window_frame);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_defaults_use_pipewire_output_and_no_windows_apps() {
+        let config = Config::default();
+        assert_eq!(config.output, "voice_mixer");
+        assert!(config.apps.is_empty());
     }
 
     #[test]

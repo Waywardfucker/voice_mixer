@@ -1,5 +1,5 @@
-//! Аудио-движок: захват микрофона (cpal), захват звука отдельных процессов (WASAPI
-//! process loopback), микширование и вывод в виртуальный кабель (cpal).
+//! Аудио-движок: захват микрофона (cpal), захват звука отдельных процессов
+//! (WASAPI / PipeWire), микширование и вывод в виртуальный кабель (cpal).
 
 use crate::config::{Config, VoiceCfg};
 use crate::dsp::{smooth_coef, MicDsp, MicParams};
@@ -404,7 +404,8 @@ struct Loopback {
 }
 
 impl Loopback {
-    fn start(pid: u32, rate: u32, src: Arc<Source>) -> Self {
+    #[cfg(windows)]
+    fn start(pid: u32, rate: u32, _exe: &str, src: Arc<Source>) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let done = Arc::new(AtomicBool::new(false));
         let (s2, d2) = (stop.clone(), done.clone());
@@ -412,6 +413,26 @@ impl Loopback {
             let _ = wasapi::initialize_mta();
             if let Err(e) = run_loopback(pid, rate, &src, &s2) {
                 *src.status.lock().unwrap() = format!("ошибка захвата: {e}");
+            }
+            d2.store(true, Relaxed);
+        });
+        Self {
+            pid,
+            stop,
+            done,
+            handle: Some(handle),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn start(pid: u32, rate: u32, exe: &str, src: Arc<Source>) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let done = Arc::new(AtomicBool::new(false));
+        let (s2, d2) = (stop.clone(), done.clone());
+        let exe = exe.to_owned();
+        let handle = std::thread::spawn(move || {
+            if let Err(e) = crate::pipewire_capture::run(pid, &exe, rate, src.clone(), s2) {
+                *src.status.lock().unwrap() = format!("ошибка PipeWire: {e}");
             }
             d2.store(true, Relaxed);
         });
@@ -433,6 +454,7 @@ impl Drop for Loopback {
     }
 }
 
+#[cfg(windows)]
 fn run_loopback(
     pid: u32,
     rate: u32,
@@ -485,7 +507,12 @@ fn find_root(sys: &System, exe: &str) -> Option<u32> {
     let matched: Vec<_> = sys
         .processes()
         .iter()
-        .filter(|(_, p)| p.name().to_string_lossy().eq_ignore_ascii_case(exe))
+        .filter(|(_, p)| {
+            p.name().to_string_lossy().eq_ignore_ascii_case(exe)
+                || p.exe()
+                    .and_then(|path| path.file_name())
+                    .is_some_and(|name| name.to_string_lossy().eq_ignore_ascii_case(exe))
+        })
         .collect();
     let ids: HashSet<Pid> = matched.iter().map(|(id, _)| **id).collect();
     matched
@@ -1302,7 +1329,7 @@ impl Engine {
                     Some(pid) => {
                         if Instant::now() >= a.retry_after {
                             *a.src.status.lock().unwrap() = format!("запуск захвата (PID {pid})");
-                            a.lb = Some(Loopback::start(pid, rate, a.src.clone()));
+                            a.lb = Some(Loopback::start(pid, rate, &a.exe, a.src.clone()));
                             a.retry_after = Instant::now() + Duration::from_secs(3);
                         }
                     }

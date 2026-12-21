@@ -34,11 +34,11 @@ pub(crate) fn node_for_app(pid: u32, executable: &str) -> Result<Option<u32>, St
     }
     let objects: serde_json::Value = serde_json::from_slice(&output.stdout)
         .map_err(|e| format!("не удалось прочитать список PipeWire ({e})"))?;
-    let Some(objects) = objects.as_array() else {
+    if !objects.is_array() {
         return Err("pw-dump вернул неожиданный формат".into());
-    };
+    }
 
-    Ok(find_node_for_app(objects, pid, executable))
+    Ok(find_node_for_app(&objects, pid, executable))
 }
 
 /// Захватывает узел приложения и переводит стереосэмплы на частоту микшера.
@@ -100,12 +100,15 @@ pub(crate) fn run(
             let Some(buffer_data) = buffers.first_mut() else {
                 return;
             };
+            let (offset, size) = {
+                let chunk = buffer_data.chunk();
+                (chunk.offset() as usize, chunk.size() as usize)
+            };
             let Some(bytes) = buffer_data.data() else {
                 return;
             };
-            let chunk = buffer_data.chunk();
-            let start = (chunk.offset() as usize).min(bytes.len());
-            let end = start.saturating_add(chunk.size() as usize).min(bytes.len());
+            let start = offset.min(bytes.len());
+            let end = start.saturating_add(size).min(bytes.len());
             let Some(raw) = bytes.get(start..end) else {
                 return;
             };

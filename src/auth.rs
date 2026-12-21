@@ -174,7 +174,10 @@ impl AuthManager {
             Ok(user) => {
                 let mut inner = self.inner.lock().unwrap();
                 inner.last_verified = Some(Instant::now());
-                inner.state = Some(State::SignedIn { id: user.id, login: user.login });
+                inner.state = Some(State::SignedIn {
+                    id: user.id,
+                    login: user.login,
+                });
             }
             Err(message) => {
                 if message == "unauthorized" {
@@ -197,7 +200,10 @@ impl AuthManager {
                 let mut inner = self.inner.lock().unwrap();
                 inner.last_verified = Some(Instant::now());
                 inner.validation_pending = false;
-                inner.state = Some(State::SignedIn { id: user.id, login: user.login });
+                inner.state = Some(State::SignedIn {
+                    id: user.id,
+                    login: user.login,
+                });
             }
             Err(message) if message == "unauthorized" => {
                 remove_saved_token();

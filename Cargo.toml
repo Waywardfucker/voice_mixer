@@ -26,12 +26,14 @@ winresource = "0.1"
 wasapi = "0.17"
 winreg = "0.52"
 native-tls = "0.2"
+keyring = { version = "3", default-features = false, features = ["windows-native"] }
 ureq = { version = "2", default-features = false, features = ["tls", "native-tls"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 pipewire = "0.10.1"
 gtk = "0.18"
 fs2 = "0.4"
+keyring = { version = "3", default-features = false, features = ["linux-native"] }
 ureq = { version = "2", default-features = false, features = ["tls"] }
 
 [profile.release]

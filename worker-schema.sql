@@ -1,0 +1,73 @@
+CREATE TABLE IF NOT EXISTS users (
+  github_id TEXT PRIMARY KEY,
+  login TEXT NOT NULL,
+  first_seen TEXT NOT NULL,
+  last_seen TEXT NOT NULL,
+  last_metric_day TEXT,
+  last_event_at INTEGER NOT NULL DEFAULT 0,
+  launches INTEGER NOT NULL DEFAULT 0,
+  blocked INTEGER NOT NULL DEFAULT 0,
+  ignore_errors INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE INDEX IF NOT EXISTS users_top ON users (blocked, launches DESC, last_seen DESC);
+
+CREATE TABLE IF NOT EXISTS daily_activity (
+  day TEXT NOT NULL,
+  github_id TEXT NOT NULL,
+  version TEXT NOT NULL,
+  platform TEXT NOT NULL,
+  PRIMARY KEY (day, github_id)
+);
+
+CREATE TABLE IF NOT EXISTS version_metrics (
+  day TEXT NOT NULL,
+  version TEXT NOT NULL,
+  platform TEXT NOT NULL,
+  launches INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (day, version, platform)
+);
+
+CREATE INDEX IF NOT EXISTS version_metrics_by_day ON version_metrics (day DESC, version, platform);
+
+CREATE TABLE IF NOT EXISTS feature_usage (
+  day TEXT NOT NULL,
+  github_id TEXT NOT NULL,
+  feature TEXT NOT NULL,
+  events INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (day, github_id, feature)
+);
+
+CREATE INDEX IF NOT EXISTS feature_usage_by_day ON feature_usage (day DESC, feature);
+
+CREATE TABLE IF NOT EXISTS error_reports (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  day TEXT NOT NULL,
+  github_id TEXT NOT NULL,
+  login TEXT NOT NULL,
+  version TEXT NOT NULL,
+  platform TEXT NOT NULL,
+  code TEXT NOT NULL,
+  occurrences INTEGER NOT NULL DEFAULT 1,
+  created_at INTEGER NOT NULL,
+  state TEXT NOT NULL DEFAULT 'new',
+  UNIQUE (day, github_id, code)
+);
+
+CREATE INDEX IF NOT EXISTS error_reports_inbox ON error_reports (state, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS notifications (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  title TEXT NOT NULL,
+  summary TEXT NOT NULL DEFAULT '',
+  body TEXT NOT NULL,
+  kind TEXT NOT NULL DEFAULT 'note',
+  href TEXT,
+  pinned INTEGER NOT NULL DEFAULT 0,
+  published INTEGER NOT NULL DEFAULT 1,
+  archived INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS notifications_public_archive ON notifications (published, archived, id DESC);

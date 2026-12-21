@@ -568,6 +568,12 @@ pub struct Config {
     pub pad_per_page: u32,
     /// Проверять наличие новой версии на GitHub
     pub update_check: bool,
+    /// Отправлять агрегированный счётчик запусков по версии и ОС.
+    pub telemetry_enabled: bool,
+    /// Последний UTC-день, когда отправлялась версия приложения.
+    pub telemetry_last_day: String,
+    /// ID уведомлений, уже просмотренных на этом устройстве.
+    pub notification_read_ids: Vec<i64>,
     /// Смена голоса включена
     pub voice_enabled: bool,
     /// Идентификатор выбранного голоса
@@ -600,6 +606,9 @@ impl Default for Config {
             pad_view: "Плитки".into(),
             pad_per_page: 24,
             update_check: true,
+            telemetry_enabled: true,
+            telemetry_last_day: String::new(),
+            notification_read_ids: Vec::new(),
             voice_enabled: false,
             voice_active: "robot".into(),
             voices: default_voices(),
@@ -874,6 +883,9 @@ mod tests {
     fn old_config_defaults_to_custom_window_frame() {
         let config = Config::from_toml_str("output = 'Line 2'").unwrap();
         assert!(!config.native_window_frame);
+        assert!(config.telemetry_enabled);
+        assert!(config.telemetry_last_day.is_empty());
+        assert!(config.notification_read_ids.is_empty());
     }
 
     #[test]

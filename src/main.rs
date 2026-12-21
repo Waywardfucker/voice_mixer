@@ -1,17 +1,20 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod auth;
 mod config;
 mod donate;
 mod dsp;
 mod engine;
 mod fonts;
 mod github_star;
+mod notifications;
 #[cfg(target_os = "linux")]
 mod pipewire_capture;
 mod seasonal_time;
 mod soundpad;
 #[cfg(windows)]
 mod start_menu;
+mod telemetry;
 mod update;
 mod voice;
 mod year_stats;
@@ -23,7 +26,7 @@ use eframe::egui::{
 use engine::Shared;
 use global_hotkey::hotkey::HotKey;
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::Arc;
@@ -221,8 +224,10 @@ fn main() -> eframe::Result<()> {
     let startup_hidden = start_menu::launch_hidden();
     #[cfg(not(windows))]
     let startup_hidden = false;
-    let start_in_tray = startup_hidden
-        || (cfg!(windows) && std::env::args_os().skip(1).any(|arg| tray_launch_arg(&arg)));
+    let has_saved_account = auth::AuthManager::has_saved_session();
+    let start_in_tray = has_saved_account
+        && (startup_hidden
+            || (cfg!(windows) && std::env::args_os().skip(1).any(|arg| tray_launch_arg(&arg))));
     let after_update = std::env::args_os()
         .skip(1)
         .any(|arg| arg == "--after-update");
@@ -239,13 +244,16 @@ fn main() -> eframe::Result<()> {
     let stats = year_stats::StatsRecorder::open().ok().map(Arc::new);
     let season_clock = Arc::new(seasonal_time::SeasonClock::new());
     let shared = Shared::new_with_services(stats, season_clock);
-    let tx = engine::spawn(shared.clone(), cfg.clone());
+    let resume_running = cfg.running;
+    let mut runtime_cfg = cfg.clone();
+    runtime_cfg.running = false;
+    let tx = engine::spawn(shared.clone(), runtime_cfg.clone());
 
     VISIBLE.store(!start_in_tray, Ordering::Relaxed);
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Voice Mixer")
-            .with_decorations(cfg.native_window_frame)
+            .with_decorations(runtime_cfg.native_window_frame)
             .with_inner_size([1380.0, 900.0])
             .with_min_inner_size([760.0, 560.0])
             .with_icon(egui::IconData {
@@ -264,8 +272,14 @@ fn main() -> eframe::Result<()> {
         options,
         Box::new(move |cc| {
             apply_style(&cc.egui_ctx);
-            fonts::apply(&cc.egui_ctx, &cfg.interface_font);
-            Ok(Box::new(App::new(&cc.egui_ctx, cfg, tx, shared)))
+            fonts::apply(&cc.egui_ctx, &runtime_cfg.interface_font);
+            Ok(Box::new(App::new(
+                &cc.egui_ctx,
+                runtime_cfg,
+                tx,
+                shared,
+                resume_running,
+            )))
         }),
     )
 }
@@ -282,6 +296,7 @@ enum Tab {
     Settings,
     Recap,
     Donate,
+    News,
 }
 
 /// Что сейчас назначается: ждём нажатие сочетания клавиш.
@@ -770,6 +785,7 @@ fn tab_title(tab: Tab) -> &'static str {
         Tab::Settings => "Настройки",
         Tab::Recap => "Итоги года",
         Tab::Donate => "Поддержать",
+        Tab::News => "Новости",
     }
 }
 
@@ -962,6 +978,12 @@ struct App {
     season_clock: Arc<seasonal_time::SeasonClock>,
     stats: Option<Arc<year_stats::StatsRecorder>>,
     star_check: github_star::StarChecker,
+    notifications: notifications::Center,
+    telemetry: telemetry::Reporter,
+    reported_error_codes: HashSet<&'static str>,
+    auth: auth::AuthManager,
+    resume_running: bool,
+    authenticated: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -976,6 +998,91 @@ impl App {
         if self.save_at.take().is_some() {
             self.cfg.save();
         }
+    }
+
+    fn record_tab_usage(&mut self, tab: Tab) {
+        let feature = match tab {
+            Tab::Mixer => "mixer",
+            Tab::Mic => "microphone",
+            Tab::Voices => "voice_effects",
+            Tab::Pad => "soundpad",
+            Tab::Binds => "hotkeys",
+            Tab::Settings => "profiles",
+            Tab::Recap => "mixer",
+            Tab::Donate => "donations",
+            Tab::News => "notifications",
+        };
+        self.telemetry.record_feature(feature);
+    }
+
+    fn observe_error(&mut self, code: &'static str, active: bool) {
+        if active {
+            if self.reported_error_codes.insert(code) {
+                self.telemetry.record_error(code);
+            }
+        } else {
+            self.reported_error_codes.remove(code);
+        }
+    }
+
+    fn ui_auth_gate(&mut self, ctx: &egui::Context) {
+        VISIBLE.store(true, Ordering::Relaxed);
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+        egui::CentralPanel::default()
+            .frame(egui::Frame::none().fill(pal().bg))
+            .show(ctx, |ui| {
+                ui.vertical_centered(|ui| {
+                    ui.add_space((ui.available_height() * 0.24).max(36.0));
+                    egui::Frame::none()
+                        .fill(pal().card)
+                        .stroke(Stroke::new(1.0_f32, pal().border))
+                        .rounding(16.0)
+                        .inner_margin(egui::Margin::same(28.0))
+                        .show(ui, |ui| {
+                            ui.set_max_width(480.0);
+                            ui.label(RichText::new("Учётная запись Voice Mixer").size(25.0).strong());
+                            ui.add_space(8.0);
+                            ui.label(RichText::new("Войдите через GitHub, чтобы продолжить. Аккаунт позволяет хранить настройки проекта и защищает функции сообщества от спама.").color(pal().dim));
+                            ui.add_space(18.0);
+                            match self.auth.state() {
+                                auth::State::Checking | auth::State::RequestingCode | auth::State::Verifying => {
+                                    ui.horizontal(|ui| {
+                                        ui.spinner();
+                                        ui.label(match self.auth.state() {
+                                            auth::State::Checking => "Проверяем сохранённый вход…",
+                                            auth::State::Verifying => "Проверяем аккаунт GitHub…",
+                                            _ => "Запрашиваем код для входа…",
+                                        });
+                                    });
+                                }
+                                auth::State::AwaitingAuthorization { user_code, verification_uri } => {
+                                    ui.label("Откройте GitHub и введите этот код:");
+                                    ui.add_space(6.0);
+                                    ui.label(RichText::new(user_code).size(27.0).strong().color(pal().accent_light));
+                                    ui.hyperlink_to("Открыть страницу подтверждения GitHub", verification_uri);
+                                    ui.add_space(6.0);
+                                    ui.horizontal(|ui| { ui.spinner(); ui.label("Ожидаем подтверждение…"); });
+                                }
+                                auth::State::Error(message) => {
+                                    ui.colored_label(YELLOW, message);
+                                    ui.add_space(10.0);
+                                    if ui.button("Повторить вход через GitHub").clicked() {
+                                        self.auth.begin_login();
+                                    }
+                                }
+                                auth::State::SignedOut => {
+                                    if ui.button(RichText::new("Создать аккаунт / войти через GitHub").strong()).clicked() {
+                                        self.auth.begin_login();
+                                    }
+                                }
+                                auth::State::SignedIn { .. } => {}
+                            }
+                            ui.add_space(12.0);
+                            ui.label(RichText::new("Подробности об аккаунтах и данных опубликованы в репозитории.").small().color(pal().dim));
+                            ui.hyperlink_to("Политика данных", "https://github.com/Waywardfucker/voice_mixer/blob/main/PRIVACY.md");
+                        });
+                });
+            });
     }
 
     fn track_window_motion(&mut self, ctx: &egui::Context) {
@@ -1051,8 +1158,16 @@ impl App {
         painter.rect_filled(rect, 1.5, pal().accent_light.gamma_multiply(0.85 * fade));
     }
 
-    fn new(ctx: &egui::Context, cfg: Config, tx: Sender<Config>, shared: Arc<Shared>) -> Self {
+    fn new(
+        ctx: &egui::Context,
+        cfg: Config,
+        tx: Sender<Config>,
+        shared: Arc<Shared>,
+        resume_running: bool,
+    ) -> Self {
         let mut app = Self::new_ui(cfg, tx, shared);
+        app.auth = auth::AuthManager::new();
+        app.resume_running = resume_running;
         let _ = SHARED_CFG.set(app.shared_cfg.clone());
         let rt = Arc::new(HotRt {
             cfg: app.shared_cfg.clone(),
@@ -1080,6 +1195,8 @@ impl App {
 
     fn new_ui(cfg: Config, tx: Sender<Config>, shared: Arc<Shared>) -> Self {
         let cfg_prev = cfg.clone();
+        let notification_read_ids = cfg.notification_read_ids.clone();
+        let telemetry_last_day = cfg.telemetry_last_day.clone();
         let shared_cfg = Arc::new(Mutex::new(cfg.clone()));
         let stats = shared.stats.clone();
         let season_clock = shared.season_clock.clone();
@@ -1134,6 +1251,12 @@ impl App {
             season_clock,
             stats,
             star_check: github_star::StarChecker::new(),
+            notifications: notifications::Center::new(&notification_read_ids),
+            telemetry: telemetry::Reporter::new(&telemetry_last_day),
+            reported_error_codes: HashSet::new(),
+            auth: auth::AuthManager::empty_for_tests(),
+            resume_running: false,
+            authenticated: false,
         }
     }
 
@@ -1316,6 +1439,17 @@ impl App {
                     .min_size(vec2(120.0, 36.0));
                 if ui.add(btn).clicked() {
                     self.cfg.running = !self.cfg.running;
+                    self.telemetry.record_feature("mixer");
+                }
+                if notification_bell_button(
+                    ui,
+                    self.notifications.unread_count(),
+                    self.tab == Tab::News,
+                )
+                .clicked()
+                {
+                    self.tab = Tab::News;
+                    self.record_tab_usage(Tab::News);
                 }
                 let (status, color) = if self.cfg.running {
                     ("В эфире", GREEN)
@@ -1551,6 +1685,7 @@ impl App {
                 let response = nav_button(ui, tab, label, self.tab == tab, 108.0, 38.0);
                 if response.clicked() {
                     self.tab = tab;
+                    self.record_tab_usage(tab);
                 }
             }
             if self.recap_year().is_some()
@@ -1565,6 +1700,7 @@ impl App {
                 .clicked()
             {
                 self.tab = Tab::Recap;
+                self.record_tab_usage(Tab::Recap);
             }
             self.handle_support_button(ui);
         });
@@ -1598,6 +1734,7 @@ impl App {
                     nav_button(ui, tab, label, self.tab == tab, ui.available_width(), 42.0);
                 if response.clicked() {
                     self.tab = tab;
+                    self.record_tab_usage(tab);
                 }
                 ui.add_space(4.0);
             }
@@ -1613,6 +1750,7 @@ impl App {
                 .clicked()
             {
                 self.tab = Tab::Recap;
+                self.record_tab_usage(Tab::Recap);
             }
             ui.add_space(8.0);
             self.handle_support_button(ui);
@@ -1636,6 +1774,7 @@ impl App {
                 ui.input(|i| i.time),
             ));
             self.tab = Tab::Donate;
+            self.record_tab_usage(Tab::Donate);
         }
     }
 
@@ -1652,6 +1791,13 @@ impl App {
             Tab::Settings => self.ui_settings(ui),
             Tab::Recap => self.ui_year_recap(ui),
             Tab::Donate => self.ui_donate(ui),
+            Tab::News => self.ui_notifications(ui),
+        }
+    }
+
+    fn ui_notifications(&mut self, ui: &mut egui::Ui) {
+        if self.notifications.ui(ui) {
+            self.cfg.notification_read_ids = self.notifications.read_ids();
         }
     }
 
@@ -3566,6 +3712,24 @@ impl App {
             }
         });
 
+        card(ui, "Учётная запись", |ui| {
+            match self.auth.state() {
+                auth::State::SignedIn { id: _, login } => {
+                    ui.label(format!("Вход выполнен через GitHub как @{login}"));
+                    ui.label(RichText::new("Аккаунт нужен для синхронизации объявлений и защиты функций сообщества.").small().color(pal().dim));
+                    if ui.button("Выйти из аккаунта").clicked() {
+                        self.resume_running = self.cfg.running;
+                        self.cfg.running = false;
+                        self.auth.logout();
+                        self.authenticated = false;
+                    }
+                }
+                _ => {
+                    ui.label("Нет активного аккаунта GitHub.");
+                }
+            }
+        });
+
         card(ui, "Диагностика", |ui| {
             let (ws, private) = proc_mem_mb();
             ui.label(format!(
@@ -3724,6 +3888,66 @@ impl Drop for App {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let auth_state = self.auth.state();
+        match auth_state.clone() {
+            auth::State::SignedIn { .. } => {
+                if !self.authenticated {
+                    self.authenticated = true;
+                    self.cfg.running = self.resume_running;
+                    self.resume_running = false;
+                }
+                self.auth.refresh_if_due();
+            }
+            _ => {
+                if self.authenticated {
+                    self.authenticated = false;
+                    self.resume_running = false;
+                    self.cfg.running = false;
+                }
+                if auth_state == auth::State::Checking && !VISIBLE.load(Ordering::Relaxed) {
+                    ctx.request_repaint_after(Duration::from_millis(300));
+                    return;
+                }
+                self.ui_auth_gate(ctx);
+                ctx.request_repaint_after(Duration::from_millis(250));
+                return;
+            }
+        }
+
+        if let Some(token) = self.auth.token() {
+            if let Some(day) = self
+                .telemetry
+                .send_if_due(self.cfg.telemetry_enabled, &token)
+            {
+                self.cfg.telemetry_last_day = day;
+            }
+        }
+        if self.notifications.poll(ctx) {
+            self.telemetry.record_error("notification_feed_failed");
+        }
+
+        let info = self.shared.info.lock().unwrap().clone();
+        self.observe_error(
+            "audio_output_unavailable",
+            info.out_status.to_lowercase().contains("ошибка")
+                || info.out_status.to_lowercase().contains("не найдено"),
+        );
+        let mic_status = self.shared.mic.status.lock().unwrap().to_lowercase();
+        self.observe_error(
+            "audio_input_unavailable",
+            mic_status.contains("ошибка") || mic_status.contains("не найдено"),
+        );
+        self.observe_error(
+            "pipewire_unavailable",
+            cfg!(target_os = "linux")
+                && mic_status.contains("pipewire")
+                && mic_status.contains("ошибка"),
+        );
+        self.observe_error(
+            "update_failed",
+            matches!(self.upd.get(), update::State::Error(_)),
+        );
+
         if ctx.input(|i| i.viewport().close_requested())
             && !QUIT.load(Ordering::Relaxed)
             && self.cfg.tray_on_close
@@ -3804,6 +4028,9 @@ impl eframe::App for App {
             ctx.request_repaint_after(Duration::from_millis(16));
         }
         self.was_visible = visible;
+        if visible {
+            self.notifications.start_if_needed();
+        }
         if visible && self.tab == Tab::Donate {
             self.donate.start_if_needed();
         }
@@ -3861,6 +4088,46 @@ impl eframe::App for App {
         // Изменения сравниваются с копией, сохранённой после прошлого изменения (а не с клоном на каждый кадр).
         // Так замечаются и правки до построения интерфейса: перетащенные файлы, назначение бинда.
         if self.cfg != self.cfg_prev {
+            if self.cfg.running != self.cfg_prev.running || self.cfg.apps != self.cfg_prev.apps {
+                self.telemetry.record_feature("mixer");
+            }
+            if self.cfg.mics != self.cfg_prev.mics {
+                self.telemetry.record_feature("microphone");
+                if self
+                    .cfg
+                    .mics
+                    .iter()
+                    .zip(&self.cfg_prev.mics)
+                    .any(|(now, before)| {
+                        now.denoise_on != before.denoise_on
+                            || now.hpf_on != before.hpf_on
+                            || now.eq_on != before.eq_on
+                            || now.gate_on != before.gate_on
+                    })
+                {
+                    self.telemetry.record_feature("noise_filter");
+                }
+            }
+            if self.cfg.voices != self.cfg_prev.voices
+                || self.cfg.voice_enabled != self.cfg_prev.voice_enabled
+                || self.cfg.voice_active != self.cfg_prev.voice_active
+            {
+                self.telemetry.record_feature("voice_effects");
+            }
+            if self.cfg.sounds != self.cfg_prev.sounds {
+                self.telemetry.record_feature("soundpad");
+            }
+            if self.cfg.binds != self.cfg_prev.binds {
+                self.telemetry.record_feature("hotkeys");
+            }
+            if self.cfg.monitor_on != self.cfg_prev.monitor_on {
+                self.telemetry.record_feature("monitoring");
+            }
+            if self.cfg.update_check != self.cfg_prev.update_check
+                || self.cfg.update_mode != self.cfg_prev.update_mode
+            {
+                self.telemetry.record_feature("updates");
+            }
             self.save_at = Some(Instant::now() + Duration::from_millis(500));
             let _ = self.tx.send(self.cfg.clone());
             *self.shared_cfg.lock().unwrap() = self.cfg.clone();
@@ -4348,6 +4615,77 @@ enum Ic {
     Close,
 }
 
+fn notification_bell_button(ui: &mut egui::Ui, unread: usize, active: bool) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(vec2(92.0, 36.0), Sense::click());
+    let hover = ui.ctx().animate_bool_with_time(
+        response.id,
+        response.hovered() || active,
+        ui.style().animation_time,
+    );
+    let fill = donate::mix(pal().card, pal().accent, hover * 0.30);
+    let edge = donate::mix(pal().border, pal().accent_light, hover);
+    let painter = ui.painter();
+    painter.rect_filled(rect, 8.0, fill);
+    painter.rect_stroke(rect, 8.0, Stroke::new(1.0_f32, edge));
+
+    let center = rect.left_center() + vec2(17.0, -1.0);
+    let bell = [
+        (-5.0, 3.0),
+        (-4.6, 0.0),
+        (-3.8, -4.0),
+        (-1.5, -6.4),
+        (0.0, -6.8),
+        (1.5, -6.4),
+        (3.8, -4.0),
+        (4.6, 0.0),
+        (5.0, 3.0),
+        (7.0, 5.0),
+        (7.0, 6.0),
+        (-7.0, 6.0),
+        (-7.0, 5.0),
+        (-5.0, 3.0),
+    ];
+    for pair in bell.windows(2) {
+        painter.line_segment(
+            [
+                center + vec2(pair[0].0, pair[0].1),
+                center + vec2(pair[1].0, pair[1].1),
+            ],
+            Stroke::new(1.5_f32, pal().accent_light),
+        );
+    }
+    painter.circle_filled(center + vec2(0.0, 7.5), 1.3, pal().accent_light);
+    painter.text(
+        rect.left_center() + vec2(31.0, 0.0),
+        egui::Align2::LEFT_CENTER,
+        "Новости",
+        egui::FontId::proportional(13.0),
+        Color32::WHITE,
+    );
+    if unread > 0 {
+        let badge = rect.right_top() + vec2(-5.0, 5.0);
+        painter.circle_filled(badge, 8.0, Color32::from_rgb(239, 78, 91));
+        painter.text(
+            badge,
+            egui::Align2::CENTER_CENTER,
+            if unread > 99 {
+                "99+".to_owned()
+            } else {
+                unread.to_string()
+            },
+            egui::FontId::proportional(9.0),
+            Color32::WHITE,
+        );
+    }
+    response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(if unread == 0 {
+            "Открыть новости проекта"
+        } else {
+            "Есть непрочитанные сообщения"
+        })
+}
+
 fn nav_icon(p: &egui::Painter, c: egui::Pos2, tab: Tab, color: Color32) {
     let stroke = Stroke::new(1.6_f32, color);
     let line = |a: (f32, f32), b: (f32, f32)| {
@@ -4413,6 +4751,15 @@ fn nav_icon(p: &egui::Painter, c: egui::Pos2, tab: Tab, color: Color32) {
             line((2.0, 1.0), (5.0, -4.0));
         }
         Tab::Donate => {}
+        Tab::News => {
+            p.circle_stroke(c, 6.0, stroke);
+            line((-4.0, 3.0), (-3.0, -1.0));
+            line((-3.0, -1.0), (-1.0, -4.0));
+            line((-1.0, -4.0), (1.0, -4.0));
+            line((1.0, -4.0), (3.0, -1.0));
+            line((3.0, -1.0), (4.0, 3.0));
+            line((-5.0, 4.0), (5.0, 4.0));
+        }
     }
 }
 
@@ -5299,6 +5646,7 @@ mod layout_tests {
                 Tab::Settings,
                 Tab::Recap,
                 Tab::Donate,
+                Tab::News,
             ] {
                 let ctx = egui::Context::default();
                 apply_style(&ctx);

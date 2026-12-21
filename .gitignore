@@ -1,5 +1,6 @@
 # Сборка Rust
 /target
+/.wrangler/
 
 # Архивы и временные файлы
 *.rar
@@ -8,3 +9,6 @@
 
 # Локальные планы
 /.superpowers/
+
+# Private Vercel moderation panel. Deploy from this local folder only.
+/admin-private/

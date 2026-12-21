@@ -1,0 +1,25 @@
+name = "waywardfucker"
+main = "worker.js"
+compatibility_date = "2026-12-04"
+preview_urls = false
+
+[observability]
+enabled = true
+
+[observability.logs]
+enabled = true
+
+[[d1_databases]]
+binding = "DB"
+database_name = "voice-mixer"
+database_id = "5251ad67-1dd3-4cd6-bf25-ad063eb142b9"
+
+[[ratelimits]]
+name = "LOGIN_LIMITER"
+namespace_id = "41001"
+simple = { limit = 12, period = 60 }
+
+[[ratelimits]]
+name = "METRIC_LIMITER"
+namespace_id = "41002"
+simple = { limit = 20, period = 60 }

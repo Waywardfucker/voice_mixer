@@ -7,7 +7,7 @@
 **Смешивает голос с микрофона, звук выбранных приложений и Soundpad в один виртуальный микрофон.**
 
 ![Version](https://img.shields.io/badge/version-0.8.4-7c5cff?style=flat-square)
-![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11-0078d4?style=flat-square)
+![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20%7C%20Linux-0078d4?style=flat-square)
 ![Language](https://img.shields.io/badge/rust-stable-f74c00?style=flat-square)
 ![License](https://img.shields.io/badge/license-MIT-2ea043?style=flat-square)
 
@@ -15,7 +15,7 @@
 
 <sub>Windows 10/11 · установка не нужна · бесплатно · [все версии](https://github.com/Waywardfucker/voice_mixer/releases) · [что нового](https://github.com/Waywardfucker/voice_mixer/releases/latest)</sub>
 
-<sub>Для Linux доступен исходный порт на PipeWire. См. [инструкции для Linux](linux/README.md).</sub>
+<sub>Linux x86_64 с PipeWire · [инструкции по установке и настройке](linux/README.md) · [релизы](https://github.com/Waywardfucker/voice_mixer/releases)</sub>
 
 [Возможности](#-возможности) • [Быстрый старт](#-быстрый-старт) • [Настройка](#-настройка) • [Горячие клавиши](#-горячие-клавиши) • [Конфигурация](#-конфигурация) • [Обновления](#-обновления) • [Поддержать](#-поддержать-проект) • [Сборка](#-сборка-из-исходников)
 

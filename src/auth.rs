@@ -74,6 +74,25 @@ struct SessionResponse {
     user: SessionUser,
 }
 
+fn session_http_error(status: u16, body: &str) -> String {
+    let code = serde_json::from_str::<serde_json::Value>(body)
+        .ok()
+        .and_then(|value| value.get("error")?.as_str().map(str::to_owned));
+    match code.as_deref() {
+        Some("github_authorization_failed") => {
+            "GitHub не подтвердил вход. Повторите авторизацию.".into()
+        }
+        Some("account_blocked") => "Доступ для этого GitHub-аккаунта отключён.".into(),
+        Some("auth_not_configured" | "storage_not_configured") => {
+            "Сервер входа временно не настроен. Попробуйте позже.".into()
+        }
+        Some("invalid_access_token") => {
+            "GitHub вернул некорректный токен входа. Повторите авторизацию.".into()
+        }
+        _ => format!("Сервер входа ответил с ошибкой HTTP {status}. Попробуйте позже."),
+    }
+}
+
 impl AuthManager {
     pub fn has_saved_session() -> bool {
         read_saved_token().is_some()
@@ -340,12 +359,23 @@ fn poll_access_token(device_code: &str) -> Result<Option<String>, PollError> {
 
 fn create_session(access_token: &str) -> Result<(String, SessionUser), String> {
     let payload = serde_json::json!({ "accessToken": access_token }).to_string();
-    let response = ureq::post(SESSION_URL)
-        .set("content-type", "application/json")
-        .set("User-Agent", "Voice-Mixer")
-        .timeout(Duration::from_secs(12))
-        .send_string(&payload)
-        .map_err(|_| "Сервер входа недоступен. Попробуйте позже.".to_owned())?;
+    let response =
+        match ureq::post(SESSION_URL)
+            .set("content-type", "application/json")
+            .set("User-Agent", "Voice-Mixer")
+            .timeout(Duration::from_secs(12))
+            .send_string(&payload)
+        {
+            Ok(response) => response,
+            Err(ureq::Error::Status(status, response)) => {
+                let body = response.into_string().unwrap_or_default();
+                return Err(session_http_error(status, &body));
+            }
+            Err(_) => return Err(
+                "Не удалось подключиться к серверу входа. Проверьте интернет и повторите попытку."
+                    .into(),
+            ),
+        };
     let body = response
         .into_string()
         .map_err(|_| "Сервер входа вернул некорректный ответ".to_owned())?;
@@ -430,4 +460,25 @@ fn remove_saved_token() {
         let _ = entry.delete_credential();
     }
     let _ = std::fs::remove_file(token_path());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn session_http_errors_distinguish_authentication_and_service_failures() {
+        assert_eq!(
+            session_http_error(401, r#"{"error":"github_authorization_failed"}"#),
+            "GitHub не подтвердил вход. Повторите авторизацию."
+        );
+        assert_eq!(
+            session_http_error(403, r#"{"error":"account_blocked"}"#),
+            "Доступ для этого GitHub-аккаунта отключён."
+        );
+        assert_eq!(
+            session_http_error(503, r#"{"error":"auth_not_configured"}"#),
+            "Сервер входа временно не настроен. Попробуйте позже."
+        );
+    }
 }

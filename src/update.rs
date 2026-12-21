@@ -796,19 +796,38 @@ pub fn cleanup_old() {
 /// Запустить новую копию программы; она подождёт, пока закроется эта (флаг `--after-update`).
 pub fn restart(minimized: bool) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    restart_command(exe, minimized)
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("не удалось запустить новую версию ({e})"))
+}
+
+fn restart_command(exe: std::path::PathBuf, minimized: bool) -> std::process::Command {
     let mut cmd = std::process::Command::new(exe);
     cmd.arg("--after-update");
     if minimized {
         cmd.arg("--minimized");
     }
-    cmd.spawn()
-        .map(|_| ())
-        .map_err(|e| format!("не удалось запустить новую версию ({e})"))
+    cmd
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restart_child_receives_post_update_flag_and_optional_minimized_flag() {
+        let normal = restart_command("voice-mixer.exe".into(), false);
+        let normal_args: Vec<_> = normal.get_args().map(|arg| arg.to_string_lossy()).collect();
+        assert_eq!(normal_args, ["--after-update"]);
+
+        let minimized = restart_command("voice-mixer.exe".into(), true);
+        let minimized_args: Vec<_> = minimized
+            .get_args()
+            .map(|arg| arg.to_string_lossy())
+            .collect();
+        assert_eq!(minimized_args, ["--after-update", "--minimized"]);
+    }
 
     const HASH: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 

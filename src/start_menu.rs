@@ -164,7 +164,7 @@ fn startup_link_tracks_renamed_target_without_arguments() -> io::Result<()> {
     let result = (|| {
         let exe = dir.join("voice-mixer.exe");
         let renamed_exe = dir.join("renamed-mixer.exe");
-        std::fs::write(&exe, b"test executable")?;
+        std::fs::copy(std::env::current_exe()?, &exe)?;
         let working_dir = exe.parent().unwrap();
         save_startup(&shortcut, &exe)?;
         assert!(startup_owned(&shortcut, &exe)?);

@@ -1031,6 +1031,9 @@ impl App {
         egui::CentralPanel::default()
             .frame(egui::Frame::none().fill(pal().bg))
             .show(ctx, |ui| {
+                if custom_titlebar_enabled(self.cfg.native_window_frame) {
+                    self.ui_window_titlebar(ui);
+                }
                 ui.vertical_centered(|ui| {
                     ui.add_space((ui.available_height() * 0.24).max(36.0));
                     egui::Frame::none()
@@ -5136,11 +5139,28 @@ fn wide(s: &str) -> Vec<u16> {
 /// true — это первая копия, можно продолжать запуск.
 /// false — копия уже запущена: ей отправлен сигнал показать окно (если запуск не автозапуском в трей).
 /// `wait` — перезапуск после обновления: ждём до 15 с, пока закроется прежняя копия.
-#[cfg(windows)]
-fn acquire_single_instance(quiet: bool, wait: bool) -> bool {
+fn retry_single_instance(
+    wait: bool,
+    mut attempt: impl FnMut() -> bool,
+    mut pause: impl FnMut(Duration),
+) -> bool {
     let attempts = if wait { 60 } else { 1 };
     for n in 0..attempts {
-        unsafe {
+        if attempt() {
+            return true;
+        }
+        if n + 1 < attempts {
+            pause(Duration::from_millis(250));
+        }
+    }
+    false
+}
+
+#[cfg(windows)]
+fn acquire_single_instance(quiet: bool, wait: bool) -> bool {
+    retry_single_instance(
+        wait,
+        || unsafe {
             let m = CreateMutexW(
                 std::ptr::null(),
                 0,
@@ -5174,19 +5194,17 @@ fn acquire_single_instance(quiet: bool, wait: bool) -> bool {
                     CloseHandle(ev);
                 }
             }
-        }
-        if n + 1 < attempts {
-            std::thread::sleep(Duration::from_millis(250));
-        }
-    }
-    false
+            false
+        },
+        std::thread::sleep,
+    )
 }
 
 #[cfg(target_os = "linux")]
 static INSTANCE_LOCK: std::sync::OnceLock<std::fs::File> = std::sync::OnceLock::new();
 
 #[cfg(target_os = "linux")]
-fn acquire_single_instance(_quiet: bool, _wait: bool) -> bool {
+fn acquire_single_instance(_quiet: bool, wait: bool) -> bool {
     use fs2::FileExt;
     use std::fs::OpenOptions;
     use std::os::unix::fs::OpenOptionsExt;
@@ -5202,18 +5220,24 @@ fn acquire_single_instance(_quiet: bool, _wait: bool) -> bool {
         .map(std::path::PathBuf::from)
         .unwrap_or_else(std::env::temp_dir)
         .join(format!("voice-mixer-{uid}.lock"));
-    let Ok(file) = OpenOptions::new()
-        .create(true)
-        .write(true)
-        .mode(0o600)
-        .open(path)
-    else {
-        return false;
-    };
-    if file.try_lock_exclusive().is_err() {
-        return false;
-    }
-    INSTANCE_LOCK.set(file).is_ok()
+    retry_single_instance(
+        wait,
+        || {
+            let Ok(file) = OpenOptions::new()
+                .create(true)
+                .write(true)
+                .mode(0o600)
+                .open(&path)
+            else {
+                return false;
+            };
+            if file.try_lock_exclusive().is_err() {
+                return false;
+            }
+            INSTANCE_LOCK.set(file).is_ok()
+        },
+        std::thread::sleep,
+    )
 }
 
 #[cfg(not(any(windows, target_os = "linux")))]
@@ -5635,6 +5659,40 @@ mod layout_tests {
     use super::*;
 
     #[test]
+    fn after_update_waits_for_the_previous_process_to_release_its_lock() {
+        let mut attempts = 0;
+        let mut waits = 0;
+        let acquired = retry_single_instance(
+            true,
+            || {
+                attempts += 1;
+                attempts == 3
+            },
+            |_| waits += 1,
+        );
+        assert!(acquired);
+        assert_eq!(attempts, 3);
+        assert_eq!(waits, 2);
+    }
+
+    #[test]
+    fn regular_launch_does_not_wait_for_a_running_instance() {
+        let mut attempts = 0;
+        let mut waits = 0;
+        let acquired = retry_single_instance(
+            false,
+            || {
+                attempts += 1;
+                false
+            },
+            |_| waits += 1,
+        );
+        assert!(!acquired);
+        assert_eq!(attempts, 1);
+        assert_eq!(waits, 0);
+    }
+
+    #[test]
     fn all_tabs_fit_at_three_window_widths() {
         for width in [760.0, 1040.0, 1920.0] {
             for tab in [
@@ -5777,6 +5835,48 @@ mod layout_tests {
     fn custom_titlebar_is_hidden_for_windows_frame() {
         assert!(custom_titlebar_enabled(false));
         assert!(!custom_titlebar_enabled(true));
+    }
+
+    #[test]
+    fn login_screen_titlebar_starts_a_window_drag() {
+        let ctx = egui::Context::default();
+        apply_style(&ctx);
+        let (tx, _) = std::sync::mpsc::channel();
+        let mut app = App::new_ui(Config::default(), tx, Shared::new());
+        let start = egui::pos2(250.0, 16.0);
+        let input = |events| egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                vec2(900.0, 650.0),
+            )),
+            events,
+            ..Default::default()
+        };
+        let _ = ctx.run(input(vec![]), |ctx| app.ui_auth_gate(ctx));
+        let _ = ctx.run(input(vec![egui::Event::PointerMoved(start)]), |ctx| {
+            app.ui_auth_gate(ctx)
+        });
+        let _ = ctx.run(
+            input(vec![egui::Event::PointerButton {
+                pos: start,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::default(),
+            }]),
+            |ctx| app.ui_auth_gate(ctx),
+        );
+        let output = ctx.run(
+            input(vec![egui::Event::PointerMoved(start + vec2(12.0, 0.0))]),
+            |ctx| app.ui_auth_gate(ctx),
+        );
+        let commands = &output.viewport_output[&egui::ViewportId::ROOT].commands;
+        assert!(
+            commands
+                .iter()
+                .any(|command| matches!(command, egui::ViewportCommand::StartDrag)),
+            "viewport commands were {:?}",
+            commands
+        );
     }
 
     #[test]

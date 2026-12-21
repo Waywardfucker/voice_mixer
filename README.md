@@ -2,7 +2,7 @@
 
 **Соберите микрофон, звук программ и Soundpad в один виртуальный микрофон.**
 
-![Version 0.9.0](https://img.shields.io/badge/version-0.9.0-8b68ff?style=flat-square)
+[![Последний стабильный релиз](https://img.shields.io/github/v/release/Waywardfucker/voice_mixer?style=flat-square&color=8b68ff)](https://github.com/Waywardfucker/voice_mixer/releases/latest)
 ![Windows and Linux](https://img.shields.io/badge/platform-Windows%2010%2F11%20%7C%20Linux-58d3b4?style=flat-square)
 ![MIT License](https://img.shields.io/badge/license-MIT-657286?style=flat-square)
 

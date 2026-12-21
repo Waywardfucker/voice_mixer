@@ -24,7 +24,7 @@ tar -xzf voice-mixer-linux-x86_64.tar.gz -C ~/.local/opt/voice-mixer
 
 ```sh
 sudo apt update
-sudo apt install build-essential pkg-config libclang-dev libasound2-dev libasound2-plugins libpipewire-0.3-dev libgtk-3-dev libx11-dev libxrandr-dev libxi-dev libxcursor-dev libxinerama-dev libwayland-dev libxkbcommon-dev libgl1-mesa-dev libxdo-dev pipewire-bin pipewire-pulse wireplumber pulseaudio-utils
+sudo apt install build-essential pkg-config libclang-dev libasound2-dev libasound2-plugins libpipewire-0.3-dev libgtk-3-dev libayatana-appindicator3-1 libx11-dev libxrandr-dev libxi-dev libxcursor-dev libxinerama-dev libwayland-dev libxkbcommon-dev libgl1-mesa-dev libxdo-dev pipewire-bin pipewire-pulse wireplumber pulseaudio-utils
 ```
 
 Установите стабильный Rust через [rustup](https://rustup.rs/), затем соберите проект из корневой папки репозитория:

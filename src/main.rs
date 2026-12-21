@@ -4970,6 +4970,12 @@ fn show_window(ctx: &egui::Context) {
 }
 
 fn make_tray(ctx: &egui::Context) -> Option<TrayIcon> {
+    #[cfg(target_os = "linux")]
+    if let Err(error) = gtk::init() {
+        eprintln!("Не удалось инициализировать GTK для значка в трее: {error}");
+        return None;
+    }
+
     let menu = Menu::new();
     let show = MenuItem::new("Показать", true, None);
     let quit = MenuItem::new("Выход", true, None);

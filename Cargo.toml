@@ -30,6 +30,7 @@ ureq = { version = "2", default-features = false, features = ["native-tls"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 pipewire = "0.10.1"
+gtk = "0.18"
 fs2 = "0.4"
 ureq = { version = "2", default-features = false, features = ["tls"] }
 

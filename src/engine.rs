@@ -175,6 +175,11 @@ impl Source {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn buffered_sample_count(&self) -> usize {
+        self.buf.lock().unwrap().len()
+    }
+
     /// Домешать источник в `out` (стерео interleaved).
     fn mix_into(&self, out: &mut [f32], rate: u32) {
         let vol = if self.enabled.load(Relaxed) {

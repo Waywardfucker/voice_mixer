@@ -7,6 +7,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 pub const PROXY_URL: &str = "https://waywardfucker.waywardfckr.workers.dev/api/donate";
+const DATA_UNAVAILABLE: &str =
+    "Данные DonateX сейчас недоступны. Страница поддержки продолжает работать.";
 
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct Goal {
@@ -37,9 +39,9 @@ struct Response {
 
 pub struct Data {
     value: Option<Response>,
-    rx: Option<Receiver<Result<Response, String>>>,
+    rx: Option<Receiver<Result<Response, ()>>>,
     loading: bool,
-    error: Option<String>,
+    error: bool,
     last_request: Option<Instant>,
     retry_after: Duration,
 }
@@ -50,7 +52,7 @@ impl Data {
             value: None,
             rx: None,
             loading: false,
-            error: None,
+            error: false,
             last_request: None,
             retry_after: Duration::from_secs(60),
         }
@@ -76,27 +78,30 @@ impl Data {
         let (tx, rx) = mpsc::channel();
         self.rx = Some(rx);
         self.loading = true;
-        self.error = None;
+        self.error = false;
         self.last_request = Some(Instant::now());
-        thread::Builder::new()
+        let result = thread::Builder::new()
             .name("donatex".into())
             .spawn(move || {
-                let result = (|| {
+                let result = (|| -> Result<Response, ()> {
                     let response = ureq::get(PROXY_URL)
                         .timeout(Duration::from_secs(8))
                         .call()
-                        .map_err(|e| format!("сеть: {e}"))?;
+                        .map_err(|_| ())?;
                     if response.status() != 200 {
-                        return Err(format!("сервер вернул HTTP {}", response.status()));
+                        return Err(());
                     }
-                    let text = response
-                        .into_string()
-                        .map_err(|e| format!("ответ DonateX: {e}"))?;
-                    serde_json::from_str(&text).map_err(|e| format!("ответ DonateX: {e}"))
+                    let text = response.into_string().map_err(|_| ())?;
+                    serde_json::from_str(&text).map_err(|_| ())
                 })();
                 let _ = tx.send(result);
-            })
-            .ok();
+            });
+        if result.is_err() {
+            self.rx = None;
+            self.loading = false;
+            self.error = true;
+            self.last_request = Some(Instant::now());
+        }
     }
 
     pub fn poll(&mut self, ctx: &egui::Context) {
@@ -110,15 +115,15 @@ impl Data {
                 self.retry_after = Duration::from_secs(60);
                 ctx.request_repaint();
             }
-            Ok(Err(error)) => {
-                self.error = Some(error);
+            Ok(Err(())) => {
+                self.error = true;
                 self.loading = false;
                 self.last_request = Some(Instant::now());
                 self.retry_after = Duration::from_secs(60);
                 ctx.request_repaint_after(self.retry_after);
             }
             Err(TryRecvError::Disconnected) => {
-                self.error = Some("поток обновления завершился".into());
+                self.error = true;
                 self.loading = false;
                 self.last_request = Some(Instant::now());
                 self.retry_after = Duration::from_secs(60);
@@ -135,25 +140,30 @@ impl Data {
             egui::Frame::none()
                 .fill(surface)
                 .rounding(12.0)
-                .inner_margin(20.0)
+                .inner_margin(18.0)
                 .show(ui, |ui| {
-                    ui.set_min_height(210.0);
-                    ui.vertical_centered(|ui| {
-                        ui.add_space(64.0);
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.spinner();
                         ui.label(
-                            RichText::new("Загрузка данных DonateX…")
-                                .size(18.0)
+                            RichText::new("Загружаем статистику DonateX")
+                                .size(16.0)
                                 .color(dim),
                         );
                     });
                 });
         }
-        if let Some(err) = &self.error {
-            ui.label(
-                RichText::new(err)
-                    .small()
-                    .color(Color32::from_rgb(230, 190, 60)),
-            );
+        if self.error && self.value.is_none() {
+            egui::Frame::none()
+                .fill(mix(surface, Color32::from_rgb(230, 177, 95), 0.1))
+                .rounding(12.0)
+                .inner_margin(16.0)
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(RichText::new("Статистика временно недоступна").strong());
+                    ui.label(RichText::new(DATA_UNAVAILABLE).color(dim));
+                    ui.hyperlink_to("Открыть DonateX", DONATE_URL);
+                });
         }
         if let Some(v) = &self.value {
             ui.vertical(|ui| {
@@ -186,8 +196,14 @@ impl Data {
                         });
                         ui.add_space(10.0);
                         let available = ui.available_width();
+                        let target_progress = (percent / 100.0).clamp(0.0, 1.0) as f32;
+                        let progress = ui.ctx().animate_value_with_time(
+                            egui::Id::new("donatex-goal-progress"),
+                            target_progress,
+                            0.75,
+                        );
                         ui.add(
-                            egui::ProgressBar::new((percent / 100.0).clamp(0.0, 1.0) as f32)
+                            egui::ProgressBar::new(progress)
                                 .desired_width(available)
                                 .desired_height(26.0)
                                 .text(format!("{percent:.0}%")),
@@ -217,22 +233,68 @@ impl Data {
                                 );
                             });
                         }
+                        let max_amount = v
+                            .top
+                            .iter()
+                            .take(10)
+                            .map(|d| d.amount.max(0.0))
+                            .fold(0.0_f64, f64::max);
                         for (i, d) in v.top.iter().take(10).enumerate() {
-                            ui.horizontal_wrapped(|ui| {
-                                ui.label(
-                                    RichText::new(format!("#{}", i + 1))
-                                        .size(17.0)
-                                        .strong()
-                                        .color(Color32::from_rgb(230, 190, 60)),
-                                );
-                                ui.label(RichText::new(&d.name).size(17.0));
-                                ui.label(
-                                    RichText::new(format!("{:.0} RUB", d.amount))
-                                        .size(17.0)
-                                        .strong(),
-                                );
-                            });
-                            ui.separator();
+                            let target = if max_amount > 0.0 {
+                                (d.amount.max(0.0) / max_amount) as f32
+                            } else {
+                                0.0
+                            };
+                            let progress = ui.ctx().animate_value_with_time(
+                                egui::Id::new(("donatex-top-progress", i)),
+                                target,
+                                0.6,
+                            );
+                            egui::Frame::none()
+                                .fill(mix(surface, Color32::WHITE, 0.025))
+                                .rounding(8.0)
+                                .inner_margin(egui::Margin::symmetric(10.0, 7.0))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.label(
+                                            RichText::new(format!("#{:02}", i + 1))
+                                                .size(15.0)
+                                                .strong()
+                                                .color(Color32::from_rgb(230, 190, 60)),
+                                        );
+                                        ui.label(RichText::new(&d.name).size(16.0));
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                ui.label(
+                                                    RichText::new(format!(
+                                                        "{:.0} RUB",
+                                                        d.amount.max(0.0)
+                                                    ))
+                                                    .size(15.0)
+                                                    .strong(),
+                                                );
+                                            },
+                                        );
+                                    });
+                                    ui.add(
+                                        egui::ProgressBar::new(progress)
+                                            .desired_height(4.0)
+                                            .fill(Color32::from_rgb(150, 120, 255)),
+                                    );
+                                });
+                            ui.add_space(6.0);
+                        }
+                        if self.error {
+                            ui.add_space(6.0);
+                            ui.label(
+                                RichText::new(
+                                    "Показаны последние загруженные данные. Обновление временно недоступно.",
+                                )
+                                .small()
+                                .color(dim),
+                            );
                         }
                     });
             });
@@ -270,22 +332,34 @@ pub const TOP_WIDGET_URL: &str =
 /// QR-код страницы доната.
 pub const DONATE_QR: &[u8] = include_bytes!("../assets/donatex_qr.png");
 const TIKTOK_QR: &[u8] = include_bytes!("../assets/tiktok_qr.png");
+const YOUTUBE_QR: &[u8] = include_bytes!("../assets/youtube_qr.png");
 
 /// Страница проекта на внешней платформе.
 pub struct Platform {
     pub name: &'static str,
+    pub icon: &'static str,
     pub handle: &'static str,
     pub url: &'static str,
     pub qr: Option<&'static [u8]>,
 }
 
 /// Наши платформы. Чтобы добавить новую, достаточно дописать строку (QR-картинка необязательна).
-pub const PLATFORMS: &[Platform] = &[Platform {
-    name: "TikTok",
-    handle: "@voice.mixer.wwproject",
-    url: "https://www.tiktok.com/@voice.mixer.wwproject",
-    qr: Some(TIKTOK_QR),
-}];
+pub const PLATFORMS: &[Platform] = &[
+    Platform {
+        name: "TikTok",
+        icon: "♫",
+        handle: "@voice.mixer.wwproject",
+        url: "https://www.tiktok.com/@voice.mixer.wwproject",
+        qr: Some(TIKTOK_QR),
+    },
+    Platform {
+        name: "YouTube",
+        icon: "▶",
+        handle: "@VOICEMIXER",
+        url: "https://www.youtube.com/@VOICEMIXER",
+        qr: Some(YOUTUBE_QR),
+    },
+];
 
 /// Загрузить PNG из памяти в текстуру egui.
 pub fn load_png(ctx: &egui::Context, name: &str, bytes: &[u8]) -> Option<egui::TextureHandle> {
@@ -461,5 +535,21 @@ mod animation_tests {
         assert!(fx.reveal(10.5) > 0.0);
         assert!(fx.active(10.5));
         assert!(!fx.active(11.5));
+    }
+
+    #[test]
+    fn youtube_is_listed_as_a_clickable_platform() {
+        let youtube = PLATFORMS.iter().find(|platform| platform.name == "YouTube");
+        assert_eq!(
+            youtube.map(|platform| platform.url),
+            Some("https://www.youtube.com/@VOICEMIXER")
+        );
+        assert!(image::load_from_memory(YOUTUBE_QR).is_ok());
+    }
+
+    #[test]
+    fn donation_fallback_does_not_expose_the_api_endpoint() {
+        assert!(!DATA_UNAVAILABLE.contains("workers.dev"));
+        assert!(DATA_UNAVAILABLE.contains("DonateX"));
     }
 }

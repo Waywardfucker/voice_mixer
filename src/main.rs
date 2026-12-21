@@ -2903,7 +2903,10 @@ impl App {
                                 }
                             }
                             ui.vertical(|ui| {
-                                ui.label(RichText::new(format!("♫  {}", platform.name)).strong());
+                                ui.label(
+                                    RichText::new(format!("{}  {}", platform.icon, platform.name))
+                                        .strong(),
+                                );
                                 ui.label(platform.handle);
                                 ui.hyperlink_to("Открыть профиль", platform.url);
                             });

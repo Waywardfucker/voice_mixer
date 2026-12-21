@@ -38,7 +38,7 @@ pub(crate) fn node_for_app(pid: u32, executable: &str) -> Result<Option<u32>, St
         return Err("pw-dump вернул неожиданный формат".into());
     };
 
-    Ok(find_node_for_app(&objects, pid, executable))
+    Ok(find_node_for_app(objects, pid, executable))
 }
 
 /// Захватывает узел приложения и переводит стереосэмплы на частоту микшера.
@@ -54,7 +54,8 @@ pub(crate) fn run(
         .ok_or_else(|| format!("аудиопоток {} (PID {pid}) не найден в PipeWire", executable))?;
 
     let mainloop = pw::main_loop::MainLoopBox::new(None).map_err(|e| e.to_string())?;
-    let context = pw::context::ContextBox::new(&mainloop, None).map_err(|e| e.to_string())?;
+    let context =
+        pw::context::ContextBox::new(mainloop.loop_(), None).map_err(|e| e.to_string())?;
     let core = context.connect(None).map_err(|e| e.to_string())?;
     let props = pw::properties::properties! {
         *pw::keys::MEDIA_TYPE => "Audio",
@@ -150,7 +151,8 @@ pub(crate) fn run(
     .map_err(|e| e.to_string())?
     .0
     .into_inner();
-    let mut params = [Pod::from_bytes(&encoded).map_err(|e| e.to_string())?];
+    let mut params = [Pod::from_bytes(&encoded)
+        .ok_or_else(|| "PipeWire не смог прочитать формат аудиопотока".to_string())?];
     stream
         .connect(
             spa::utils::Direction::Input,

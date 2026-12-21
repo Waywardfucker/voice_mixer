@@ -1,4 +1,4 @@
-#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod config;
 mod donate;
@@ -6,6 +6,8 @@ mod dsp;
 mod engine;
 mod fonts;
 mod github_star;
+#[cfg(target_os = "linux")]
+mod pipewire_capture;
 mod seasonal_time;
 mod soundpad;
 #[cfg(windows)]
@@ -29,6 +31,7 @@ use std::sync::{Mutex, RwLock};
 use std::time::{Duration, Instant};
 use tray_icon::menu::{Menu, MenuEvent, MenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
+#[cfg(windows)]
 use winreg::{enums::HKEY_CURRENT_USER, RegKey};
 
 #[derive(Clone, Copy)]
@@ -181,7 +184,9 @@ const YELLOW: Color32 = Color32::from_rgb(230, 190, 60);
 const RED: Color32 = Color32::from_rgb(230, 80, 90);
 const SIGNAL: Color32 = Color32::from_rgb(93, 218, 190);
 
+#[cfg(windows)]
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+#[cfg(windows)]
 const PRESETS: [(&str, &str); 6] = [
     ("Яндекс Браузер", "browser.exe"),
     ("Яндекс Музыка", "Яндекс Музыка.exe"),
@@ -191,13 +196,33 @@ const PRESETS: [(&str, &str); 6] = [
     ("Spotify", "Spotify.exe"),
 ];
 
+#[cfg(target_os = "linux")]
+const PRESETS: [(&str, &str); 6] = [
+    ("Firefox", "firefox"),
+    ("Chromium", "chromium"),
+    ("Google Chrome", "chrome"),
+    ("VLC", "vlc"),
+    ("Spotify", "spotify"),
+    ("Discord", "discord"),
+];
+
+#[cfg(not(any(windows, target_os = "linux")))]
+const PRESETS: [(&str, &str); 6] = [
+    ("Firefox", "firefox"),
+    ("Chromium", "chromium"),
+    ("Google Chrome", "chrome"),
+    ("VLC", "vlc"),
+    ("Spotify", "spotify"),
+    ("Discord", "discord"),
+];
+
 fn main() -> eframe::Result<()> {
     #[cfg(windows)]
     let startup_hidden = start_menu::launch_hidden();
     #[cfg(not(windows))]
     let startup_hidden = false;
-    let start_in_tray =
-        startup_hidden || std::env::args_os().skip(1).any(|arg| tray_launch_arg(&arg));
+    let start_in_tray = startup_hidden
+        || (cfg!(windows) && std::env::args_os().skip(1).any(|arg| tray_launch_arg(&arg)));
     let after_update = std::env::args_os()
         .skip(1)
         .any(|arg| arg == "--after-update");
@@ -362,6 +387,10 @@ impl HotRt {
 
 /// Периодическая проверка обновлений: через 12 секунд после запуска и затем раз в 6 часов.
 fn start_update_thread(ctx: egui::Context, upd: Arc<update::Updater>, cfg: Arc<Mutex<Config>>) {
+    if !cfg!(windows) {
+        let _ = (ctx, upd, cfg);
+        return;
+    }
     std::thread::Builder::new()
         .name("updates".into())
         .spawn(move || {
@@ -1254,7 +1283,9 @@ impl App {
 
     fn ui(&mut self, ui: &mut egui::Ui) {
         self.ui_header(ui, true);
-        self.ui_update_banner(ui);
+        if cfg!(windows) {
+            self.ui_update_banner(ui);
+        }
         self.ui_navigation_row(ui);
         self.ui_page(ui);
     }
@@ -3546,7 +3577,7 @@ impl App {
                 if ui.button("Очистить кэш звуков").clicked() {
                     self.shared.pad.clear_cache();
                 }
-                if ui.button("Освободить память").clicked() {
+                if cfg!(windows) && ui.button("Освободить память").clicked() {
                     trim_memory();
                 }
             });
@@ -3557,82 +3588,100 @@ impl App {
             );
         });
 
-        card(ui, "Обновления", |ui| {
-            ui.label(
-                RichText::new(format!("Текущая версия: {}", update::CURRENT))
-                    .small()
-                    .color(pal().dim),
-            );
-            let status = match self.upd.get() {
-                update::State::Idle => "Ещё не проверялось".to_string(),
-                update::State::Checking => "Проверка…".to_string(),
-                update::State::UpToDate => "У вас последняя версия".to_string(),
-                update::State::Available(r) => format!("Доступна версия {}", r.version),
-                update::State::Downloading { version, progress } => {
-                    format!(
-                        "Загрузка {version}: {:.0}% ({:.1}/{:.1} МБ)",
-                        progress.percent(),
-                        progress.downloaded as f64 / 1_000_000.0,
-                        progress.total as f64 / 1_000_000.0
-                    )
-                }
-                update::State::Ready(v) => format!("Версия {v} установлена, нужен перезапуск"),
-                update::State::Error(e) => format!("Ошибка: {e}"),
-            };
-            ui.label(RichText::new(status).strong().color(pal().accent_light));
-            if ui.button("Проверить сейчас").clicked() {
-                self.upd_dismissed.clear();
-                self.upd_msg.clear();
-                self.upd.check(ctx.clone(), self.cfg.update_mode == "auto");
-            }
-            if matches!(self.upd.get(), update::State::Error(_)) {
-                ui.hyperlink_to(
-                    "Открыть релизы на GitHub",
-                    format!("https://github.com/{}/releases/latest", update::REPO),
+        if cfg!(windows) {
+            card(ui, "Обновления", |ui| {
+                ui.label(
+                    RichText::new(format!("Текущая версия: {}", update::CURRENT))
+                        .small()
+                        .color(pal().dim),
                 );
-            }
-            visible_checkbox(
-                ui,
-                &mut self.cfg.update_check,
-                "Проверять обновления при запуске и раз в 6 часов",
-            );
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("Установка").strong());
-                let sel = if self.cfg.update_mode == "auto" {
-                    "автоматически"
-                } else {
-                    "спрашивать"
+                let status = match self.upd.get() {
+                    update::State::Idle => "Ещё не проверялось".to_string(),
+                    update::State::Checking => "Проверка…".to_string(),
+                    update::State::UpToDate => "У вас последняя версия".to_string(),
+                    update::State::Available(r) => format!("Доступна версия {}", r.version),
+                    update::State::Downloading { version, progress } => {
+                        format!(
+                            "Загрузка {version}: {:.0}% ({:.1}/{:.1} МБ)",
+                            progress.percent(),
+                            progress.downloaded as f64 / 1_000_000.0,
+                            progress.total as f64 / 1_000_000.0
+                        )
+                    }
+                    update::State::Ready(v) => format!("Версия {v} установлена, нужен перезапуск"),
+                    update::State::Error(e) => format!("Ошибка: {e}"),
                 };
-                egui::ComboBox::from_id_salt("upd_mode")
-                    .selected_text(sel)
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(
-                            &mut self.cfg.update_mode,
-                            "ask".to_string(),
-                            "спрашивать",
-                        );
-                        ui.selectable_value(
-                            &mut self.cfg.update_mode,
-                            "auto".to_string(),
-                            "автоматически",
-                        );
-                    });
-            });
-            ui.label(
+                ui.label(RichText::new(status).strong().color(pal().accent_light));
+                if ui.button("Проверить сейчас").clicked() {
+                    self.upd_dismissed.clear();
+                    self.upd_msg.clear();
+                    self.upd.check(ctx.clone(), self.cfg.update_mode == "auto");
+                }
+                if matches!(self.upd.get(), update::State::Error(_)) {
+                    ui.hyperlink_to(
+                        "Открыть релизы на GitHub",
+                        format!("https://github.com/{}/releases/latest", update::REPO),
+                    );
+                }
+                visible_checkbox(
+                    ui,
+                    &mut self.cfg.update_check,
+                    "Проверять обновления при запуске и раз в 6 часов",
+                );
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Установка").strong());
+                    let sel = if self.cfg.update_mode == "auto" {
+                        "автоматически"
+                    } else {
+                        "спрашивать"
+                    };
+                    egui::ComboBox::from_id_salt("upd_mode")
+                        .selected_text(sel)
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(
+                                &mut self.cfg.update_mode,
+                                "ask".to_string(),
+                                "спрашивать",
+                            );
+                            ui.selectable_value(
+                                &mut self.cfg.update_mode,
+                                "auto".to_string(),
+                                "автоматически",
+                            );
+                        });
+                });
+                ui.label(
                 RichText::new(
                     "Voice Mixer загружает EXE из релизов проекта на GitHub и проверяет его по SHA-256. Новая версия заменит текущую после перезапуска. Для автоматической установки у релиза должна быть контрольная сумма.",
                 )
                 .small()
                 .color(pal().dim),
             );
-        });
+            });
+        } else {
+            card(ui, "Обновления", |ui| {
+                ui.label(
+                    RichText::new("Автообновление для Linux пока не включено. Новые версии можно установить из GitHub Releases.")
+                        .small()
+                        .color(pal().dim),
+                );
+                ui.hyperlink_to(
+                    "Открыть релизы на GitHub",
+                    format!("https://github.com/{}/releases", update::REPO),
+                );
+            });
+        }
 
         // ── Настройки ──
         card(ui, "Настройки", |ui| {
             if visible_checkbox(
                 ui,
                 &mut self.autostart,
-                "Запускать вместе с Windows (свёрнутым в трей)",
+                if cfg!(windows) {
+                    "Запускать вместе с Windows (свёрнутым в трей)"
+                } else {
+                    "Запускать при входе в систему"
+                },
             )
             .changed()
             {
@@ -3649,10 +3698,14 @@ impl App {
             visible_checkbox(
                 ui,
                 &mut self.cfg.tray_on_close,
-                "Кнопка закрытия сворачивает программу в трей",
+                if cfg!(windows) {
+                    "Кнопка закрытия сворачивает программу в трей"
+                } else {
+                    "Закрытие окна сворачивает программу в трей"
+                },
             );
             ui.label(
-                RichText::new("Конфиг: %APPDATA%\\VoiceMixer\\config.toml")
+                RichText::new(format!("Конфиг: {}", Config::path().display()))
                     .small()
                     .color(pal().dim),
             );
@@ -3787,7 +3840,9 @@ impl eframe::App for App {
                             .show(ui, |ui| {
                                 if sidebar {
                                     self.ui_header(ui, false);
-                                    self.ui_update_banner(ui);
+                                    if cfg!(windows) {
+                                        self.ui_update_banner(ui);
+                                    }
                                     self.ui_page(ui);
                                 } else {
                                     self.ui(ui);
@@ -4602,12 +4657,7 @@ fn request_quit(ctx: &egui::Context) {
     if let Some(c) = SHARED_CFG.get() {
         c.lock().unwrap().save();
     }
-    let h = find_own_window();
-    if h != 0 {
-        unsafe {
-            PostMessageW(h, 0x0010, 0, 0); // WM_CLOSE
-        }
-    }
+    post_close_to_window();
     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
     ctx.request_repaint();
     std::thread::spawn(|| {
@@ -4616,6 +4666,7 @@ fn request_quit(ctx: &egui::Context) {
     });
 }
 
+#[cfg(windows)]
 #[repr(C)]
 struct ProcMemCounters {
     cb: u32,
@@ -4630,6 +4681,7 @@ struct ProcMemCounters {
     peak_pagefile: usize,
 }
 
+#[cfg(windows)]
 #[link(name = "kernel32")]
 extern "system" {
     fn GetCurrentProcess() -> isize;
@@ -4649,6 +4701,7 @@ extern "system" {
     fn CloseHandle(handle: isize) -> i32;
 }
 
+#[cfg(windows)]
 #[link(name = "user32")]
 extern "system" {
     fn EnumWindows(callback: extern "system" fn(isize, isize) -> i32, lparam: isize) -> i32;
@@ -4659,6 +4712,7 @@ extern "system" {
     fn PostMessageW(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> i32;
 }
 
+#[cfg(windows)]
 extern "system" fn find_window_cb(hwnd: isize, lparam: isize) -> i32 {
     unsafe {
         let mut pid = 0u32;
@@ -4676,6 +4730,7 @@ extern "system" fn find_window_cb(hwnd: isize, lparam: isize) -> i32 {
 }
 
 /// Окно программы средствами Windows (0 — не найдено).
+#[cfg(windows)]
 fn find_own_window() -> isize {
     let mut found: isize = 0;
     unsafe {
@@ -4687,6 +4742,7 @@ fn find_own_window() -> isize {
 /// Показать и вывести на передний план окно напрямую через Windows.
 /// Команды egui применяются только во время кадра, а скрытое окно кадры может не получать,
 /// поэтому без этого окно из трея иногда не возвращалось.
+#[cfg(windows)]
 fn native_show_window() {
     let h = find_own_window();
     if h == 0 {
@@ -4699,11 +4755,30 @@ fn native_show_window() {
     }
 }
 
+#[cfg(not(windows))]
+fn native_show_window() {}
+
+#[cfg(windows)]
+fn post_close_to_window() {
+    let h = find_own_window();
+    if h != 0 {
+        unsafe {
+            PostMessageW(h, 0x0010, 0, 0); // WM_CLOSE
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn post_close_to_window() {}
+
 // ───────────────────────────── Один экземпляр программы
 
+#[cfg(windows)]
 static INSTANCE_MUTEX: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+#[cfg(windows)]
 static SHOW_EVENT: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 
+#[cfg(windows)]
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
@@ -4711,6 +4786,7 @@ fn wide(s: &str) -> Vec<u16> {
 /// true — это первая копия, можно продолжать запуск.
 /// false — копия уже запущена: ей отправлен сигнал показать окно (если запуск не автозапуском в трей).
 /// `wait` — перезапуск после обновления: ждём до 15 с, пока закроется прежняя копия.
+#[cfg(windows)]
 fn acquire_single_instance(quiet: bool, wait: bool) -> bool {
     let attempts = if wait { 60 } else { 1 };
     for n in 0..attempts {
@@ -4756,7 +4832,47 @@ fn acquire_single_instance(quiet: bool, wait: bool) -> bool {
     false
 }
 
+#[cfg(target_os = "linux")]
+static INSTANCE_LOCK: std::sync::OnceLock<std::fs::File> = std::sync::OnceLock::new();
+
+#[cfg(target_os = "linux")]
+fn acquire_single_instance(_quiet: bool, _wait: bool) -> bool {
+    use fs2::FileExt;
+    use std::fs::OpenOptions;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let uid = std::process::Command::new("id")
+        .arg("-u")
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned())
+        .unwrap_or_else(|| std::env::var("USER").unwrap_or_else(|_| "user".into()));
+    let path = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join(format!("voice-mixer-{uid}.lock"));
+    let Ok(file) = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .mode(0o600)
+        .open(path)
+    else {
+        return false;
+    };
+    if file.try_lock_exclusive().is_err() {
+        return false;
+    }
+    INSTANCE_LOCK.set(file).is_ok()
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+fn acquire_single_instance(_quiet: bool, _wait: bool) -> bool {
+    true
+}
+
 /// Ждёт сигнала от второй копии и показывает окно этой.
+#[cfg(windows)]
 fn start_show_listener(ctx: egui::Context) {
     let ev = SHOW_EVENT.load(Ordering::Relaxed);
     if ev == 0 {
@@ -4773,7 +4889,11 @@ fn start_show_listener(ctx: egui::Context) {
         .ok();
 }
 
+#[cfg(not(windows))]
+fn start_show_listener(_ctx: egui::Context) {}
+
 /// Вернуть системе неиспользуемые страницы памяти (в диспетчере задач потребление заметно падает).
+#[cfg(windows)]
 fn trim_memory() {
     unsafe {
         K32EmptyWorkingSet(GetCurrentProcess());
@@ -4781,6 +4901,7 @@ fn trim_memory() {
 }
 
 /// (рабочий набор, приватная память) процесса в МБ.
+#[cfg(windows)]
 fn proc_mem_mb() -> (usize, usize) {
     unsafe {
         let mut c = ProcMemCounters {
@@ -4804,6 +4925,33 @@ fn proc_mem_mb() -> (usize, usize) {
     }
 }
 
+#[cfg(not(windows))]
+fn trim_memory() {}
+
+#[cfg(target_os = "linux")]
+fn proc_mem_mb() -> (usize, usize) {
+    let Ok(status) = std::fs::read_to_string("/proc/self/status") else {
+        return (0, 0);
+    };
+    let value_kb = |key: &str| -> usize {
+        status
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                (name == key).then(|| value.split_whitespace().next()?.parse::<usize>().ok())?
+            })
+            .unwrap_or(0)
+    };
+    let resident = value_kb("VmRSS") / 1024;
+    let private = (value_kb("VmData") + value_kb("VmSwap")) / 1024;
+    (resident, private)
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+fn proc_mem_mb() -> (usize, usize) {
+    (0, 0)
+}
+
 fn show_window(ctx: &egui::Context) {
     if SHOW_REQUESTED.swap(true, Ordering::AcqRel) {
         return;
@@ -4822,6 +4970,12 @@ fn show_window(ctx: &egui::Context) {
 }
 
 fn make_tray(ctx: &egui::Context) -> Option<TrayIcon> {
+    #[cfg(target_os = "linux")]
+    if let Err(error) = gtk::init() {
+        eprintln!("Не удалось инициализировать GTK для значка в трее: {error}");
+        return None;
+    }
+
     let menu = Menu::new();
     let show = MenuItem::new("Показать", true, None);
     let quit = MenuItem::new("Выход", true, None);
@@ -4913,6 +5067,7 @@ fn tray_launch_arg(arg: &std::ffi::OsStr) -> bool {
 }
 
 /// Возвращает только прежнюю запись, принадлежащую этому экземпляру программы.
+#[cfg(windows)]
 fn legacy_autostart(exe: &std::path::Path) -> std::io::Result<Option<RegKey>> {
     use std::io::ErrorKind::NotFound;
     let key = match RegKey::predef(HKEY_CURRENT_USER).open_subkey(RUN_KEY) {
@@ -4932,6 +5087,7 @@ fn legacy_autostart(exe: &std::path::Path) -> std::io::Result<Option<RegKey>> {
     }
 }
 
+#[cfg(windows)]
 fn remove_legacy_autostart(exe: &std::path::Path) -> std::io::Result<()> {
     use winreg::enums::{KEY_QUERY_VALUE, KEY_SET_VALUE};
     if legacy_autostart(exe)?.is_none() {
@@ -4946,6 +5102,7 @@ fn remove_legacy_autostart(exe: &std::path::Path) -> std::io::Result<()> {
     Ok(())
 }
 
+#[cfg(windows)]
 fn migrate_autostart() -> std::io::Result<()> {
     let exe = std::env::current_exe()?;
     if legacy_autostart(&exe)?.is_some() {
@@ -4959,6 +5116,7 @@ fn migrate_autostart() -> std::io::Result<()> {
     Ok(())
 }
 
+#[cfg(windows)]
 fn is_legacy_autostart(value: &str, exe: &std::path::Path) -> bool {
     let value = value.trim();
     let path = exe.to_string_lossy();
@@ -4971,6 +5129,7 @@ fn is_legacy_autostart(value: &str, exe: &std::path::Path) -> bool {
         })
 }
 
+#[cfg(windows)]
 fn autostart_enabled() -> std::io::Result<bool> {
     let exe = std::env::current_exe()?;
     if legacy_autostart(&exe)?.is_some() {
@@ -4979,6 +5138,7 @@ fn autostart_enabled() -> std::io::Result<bool> {
     start_menu::startup_owned(&start_menu::startup_path()?, &exe)
 }
 
+#[cfg(windows)]
 fn set_autostart(on: bool) -> std::io::Result<()> {
     let exe = std::env::current_exe()?;
     let shortcut = start_menu::startup_path()?;
@@ -4994,7 +5154,83 @@ fn set_autostart(on: bool) -> std::io::Result<()> {
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(target_os = "linux")]
+fn autostart_path() -> std::path::PathBuf {
+    std::env::var_os("XDG_CONFIG_HOME")
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME").map(|home| std::path::PathBuf::from(home).join(".config"))
+        })
+        .unwrap_or_else(|| std::path::PathBuf::from("."))
+        .join("autostart")
+        .join("voice-mixer.desktop")
+}
+
+#[cfg(target_os = "linux")]
+fn desktop_entry(exe: &std::path::Path) -> String {
+    let path = exe
+        .to_string_lossy()
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('$', "\\$")
+        .replace('`', "\\`");
+    format!(
+        "[Desktop Entry]\nType=Application\nName=Voice Mixer\nComment=Voice Mixer audio mixer\nExec=\"{path}\"\nTerminal=false\nX-GNOME-Autostart-enabled=true\n"
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn migrate_autostart() -> std::io::Result<()> {
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn autostart_enabled() -> std::io::Result<bool> {
+    let exe = std::env::current_exe()?;
+    let path = autostart_path();
+    if !path.is_file() {
+        return Ok(false);
+    }
+    Ok(std::fs::read_to_string(path)? == desktop_entry(&exe))
+}
+
+#[cfg(target_os = "linux")]
+fn set_autostart(on: bool) -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind};
+    let path = autostart_path();
+    let exe = std::env::current_exe()?;
+    if on {
+        if path.exists() && !autostart_enabled()? {
+            return Err(Error::new(
+                ErrorKind::AlreadyExists,
+                "файл автозапуска voice-mixer.desktop уже занят",
+            ));
+        }
+        std::fs::create_dir_all(path.parent().unwrap_or_else(|| std::path::Path::new(".")))?;
+        std::fs::write(path, desktop_entry(&exe))
+    } else if autostart_enabled()? {
+        std::fs::remove_file(path)
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+fn migrate_autostart() -> std::io::Result<()> {
+    Ok(())
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+fn autostart_enabled() -> std::io::Result<bool> {
+    Ok(false)
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+fn set_autostart(_on: bool) -> std::io::Result<()> {
+    Ok(())
+}
+
+#[cfg(all(test, windows))]
 mod startup_tests {
     use super::*;
 
@@ -5023,6 +5259,24 @@ mod startup_tests {
             r#""D:\other\voice-mixer.exe" --minimized"#,
             exe
         ));
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod linux_startup_tests {
+    use super::*;
+
+    #[test]
+    fn desktop_entry_quotes_executable_paths() {
+        let entry = desktop_entry(std::path::Path::new("/opt/Voice Mixer/voice-mixer"));
+        assert!(entry.contains("Exec=\"/opt/Voice Mixer/voice-mixer\"\n"));
+        assert!(entry.contains("X-GNOME-Autostart-enabled=true"));
+    }
+
+    #[test]
+    fn desktop_entry_escapes_special_characters() {
+        let entry = desktop_entry(std::path::Path::new("/opt/Voice\\\"Mixer/voice-mixer"));
+        assert!(entry.contains("/opt/Voice\\\\\\\"Mixer/voice-mixer"));
     }
 }
 

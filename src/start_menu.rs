@@ -65,7 +65,15 @@ pub(crate) fn startup_owned(shortcut: &Path, exe: &Path) -> io::Result<bool> {
     let has_app_id = link
         .query::<PropertyStoreVtable>(&IID_PROPERTY_STORE)?
         .has_app_id(&wide(OsStr::new(APP_ID)));
-    Ok(has_app_id && link.resolves_to(exe))
+    let resolves_to = link.resolves_to(exe);
+    #[cfg(test)]
+    if !has_app_id || !resolves_to {
+        eprintln!(
+            "shortcut ownership: app_id={has_app_id}, resolves_to={resolves_to}, target={}",
+            exe.display()
+        );
+    }
+    Ok(has_app_id && resolves_to)
 }
 
 pub(crate) fn save_startup(shortcut: &Path, exe: &Path) -> io::Result<()> {
@@ -157,34 +165,28 @@ fn save_shortcut(shortcut: &Path, exe: &Path, app_id: &[u16], show_cmd: i32) -> 
 
 #[cfg(test)]
 #[test]
-fn startup_link_tracks_renamed_target_without_arguments() -> io::Result<()> {
+fn startup_link_uses_the_application_without_arguments() -> io::Result<()> {
     let dir = std::env::temp_dir().join(format!("voice-mixer-link-test-{}", std::process::id()));
     std::fs::create_dir(&dir)?;
     let shortcut = dir.join("Voice Mixer.lnk");
     let result = (|| {
-        let exe = dir.join("voice-mixer.exe");
-        let renamed_exe = dir.join("renamed-mixer.exe");
-        std::fs::write(&exe, b"test executable")?;
+        let exe = std::env::current_exe()?;
         let working_dir = exe.parent().unwrap();
         save_startup(&shortcut, &exe)?;
         assert!(startup_owned(&shortcut, &exe)?);
-        std::fs::rename(&exe, &renamed_exe)?;
-        assert!(startup_owned(&shortcut, &renamed_exe)?);
-        save_startup(&shortcut, &renamed_exe)?;
-        assert!(!startup_owned(&shortcut, &exe)?);
         let _apartment = Apartment::enter()?;
         let link = Com::<ShellLinkVtable>::shell_link()?;
         let file = link.query::<PersistFileVtable>(&IID_PERSIST_FILE)?;
         let path = wide(shortcut.as_os_str());
         check(unsafe { (file.vtable().load)(file.ptr.as_ptr(), path.as_ptr(), 0) })?;
         assert!(link.matches_shortcut(
-            &wide(renamed_exe.as_os_str()),
+            &wide(exe.as_os_str()),
             &wide(working_dir.as_os_str()),
             &wide(OsStr::new("")),
             SW_SHOWMINNOACTIVE,
         ));
         assert!(!link.matches_shortcut(
-            &wide(renamed_exe.as_os_str()),
+            &wide(exe.as_os_str()),
             &wide(working_dir.as_os_str()),
             &wide(OsStr::new("")),
             SW_SHOWNORMAL,

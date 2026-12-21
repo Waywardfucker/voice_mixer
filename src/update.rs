@@ -248,9 +248,13 @@ fn downloading(rel: &Release, progress: DownloadProgress) -> State {
 }
 
 fn agent() -> Result<ureq::Agent, String> {
-    let tls = native_tls::TlsConnector::new().map_err(|e| format!("TLS: {e}"))?;
-    Ok(ureq::AgentBuilder::new()
-        .tls_connector(Arc::new(tls))
+    let builder = ureq::AgentBuilder::new();
+    #[cfg(windows)]
+    let builder = {
+        let tls = native_tls::TlsConnector::new().map_err(|e| format!("TLS: {e}"))?;
+        builder.tls_connector(Arc::new(tls))
+    };
+    Ok(builder
         .redirects(0)
         .timeout_connect(Duration::from_secs(10))
         .timeout_read(Duration::from_secs(15))

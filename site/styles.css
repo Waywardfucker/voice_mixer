@@ -270,6 +270,16 @@ h1 {
   color: var(--muted);
 }
 
+.release-version {
+  display: inline-flex;
+  align-items: center;
+}
+
+.release-version img {
+  width: auto;
+  height: 20px;
+}
+
 .product-shot {
   position: relative;
   margin: 0;

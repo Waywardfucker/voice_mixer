@@ -1,0 +1,226 @@
+<!doctype html>
+<html lang="ru">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="theme-color" content="#11141b" />
+    <meta
+      name="description"
+      content="Voice Mixer смешивает голос, звук выбранных приложений и Soundpad в один виртуальный микрофон. Windows и Linux."
+    />
+    <meta property="og:type" content="website" />
+    <meta property="og:title" content="Voice Mixer — один микрофон для всего звука" />
+    <meta
+      property="og:description"
+      content="Микрофон, звук программ и Soundpad в одном виртуальном микрофоне. Бесплатно для Windows и Linux."
+    />
+    <meta property="og:locale" content="ru_RU" />
+    <meta property="og:image" content="https://waywardfucker.github.io/voice_mixer/assets/mixer-screen.png" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <title>Voice Mixer — один микрофон для всего звука</title>
+    <link rel="icon" href="assets/favicon.svg" type="image/svg+xml" />
+    <link rel="stylesheet" href="styles.css" />
+  </head>
+  <body>
+    <a class="skip-link" href="#main">Перейти к содержимому</a>
+
+    <header class="site-header">
+      <a class="brand" href="#top" aria-label="Voice Mixer — наверх">
+        <span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span>
+        <span>Voice Mixer</span>
+      </a>
+      <nav class="main-nav" aria-label="Основная навигация">
+        <a href="#start">Как начать</a>
+        <a href="#links">Ссылки и QR</a>
+        <a href="https://github.com/Waywardfucker/voice_mixer/blob/main/docs/technical-guide.md">Технический обзор</a>
+      </nav>
+      <a class="header-download" href="https://github.com/Waywardfucker/voice_mixer/releases/latest">Скачать</a>
+    </header>
+
+    <main id="main">
+      <section class="hero section-wrap" id="top" aria-labelledby="hero-title">
+        <div class="hero-copy">
+          <p class="kicker"><span class="signal-dot"></span> Windows и Linux</p>
+          <h1 id="hero-title">Микрофон, приложения и Soundpad — в одном виртуальном микрофоне.</h1>
+          <p class="hero-lede">
+            Voice Mixer собирает звук из выбранных источников и отправляет его в Discord, OBS,
+            Zoom или игру как звук одного микрофона.
+          </p>
+          <div class="hero-actions">
+            <a class="button button-primary" href="https://github.com/Waywardfucker/voice_mixer/releases/latest/download/voice-mixer.exe">
+              Скачать для Windows
+            </a>
+            <a class="button button-secondary" href="https://github.com/Waywardfucker/voice_mixer/releases/latest/download/voice-mixer-linux-x86_64.tar.gz">
+              Linux x86_64
+            </a>
+          </div>
+          <p class="release-line">
+            Версия 0.9.0
+            <span aria-hidden="true">·</span>
+            <a href="https://github.com/Waywardfucker/voice_mixer/releases/latest">Все файлы и контрольные суммы</a>
+          </p>
+        </div>
+
+        <figure class="product-shot">
+          <img
+            src="assets/mixer-screen.png"
+            alt="Окно Voice Mixer с фейдерами микрофона, приложений, Soundpad и виртуального выхода"
+            width="1920"
+            height="1032"
+          />
+          <figcaption>Уровень каждого источника настраивается отдельно</figcaption>
+        </figure>
+      </section>
+
+      <section class="purpose-band" aria-label="Что делает Voice Mixer">
+        <div class="section-wrap purpose-inner">
+          <span class="purpose-symbol" aria-hidden="true">∿</span>
+          <p>Соберите нужный звук и выберите виртуальный кабель микрофоном в приложении для звонков или стрима.</p>
+        </div>
+      </section>
+
+      <section class="section-wrap start-section" id="start" aria-labelledby="start-title">
+        <div class="section-heading">
+          <p class="kicker">Быстрый старт</p>
+          <h2 id="start-title">Три шага до первого микса</h2>
+          <p>Идея одинакова на обеих системах. Отличается только виртуальное аудиоустройство.</p>
+        </div>
+
+        <ol class="steps">
+          <li>
+            <span class="step-index">01</span>
+            <h3>Установите виртуальный выход</h3>
+            <p>В Windows подойдёт VB-CABLE. На Linux настройте виртуальный выход PipeWire по инструкции.</p>
+          </li>
+          <li>
+            <span class="step-index">02</span>
+            <h3>Добавьте источники</h3>
+            <p>Выберите микрофон, приложения и звуки Soundpad, которые должны попасть в микс.</p>
+          </li>
+          <li>
+            <span class="step-index">03</span>
+            <h3>Выберите кабель как микрофон</h3>
+            <p>В Discord, OBS или игре укажите виртуальный выход Voice Mixer как устройство ввода.</p>
+          </li>
+        </ol>
+
+        <div class="platform-guides">
+          <article class="platform-guide">
+            <span class="platform-name">Windows 10/11</span>
+            <p>Скачайте EXE, выберите <code>CABLE Input</code> в настройках выхода, а <code>CABLE Output</code> — микрофоном в нужной программе.</p>
+            <a href="https://vb-audio.com/Cable/">Скачать VB-CABLE</a>
+          </article>
+          <article class="platform-guide platform-guide-linux">
+            <span class="platform-name">Linux x86_64</span>
+            <p>Нужна графическая сессия с PipeWire. Архив, установка виртуального выхода и настройка микрофона описаны в руководстве.</p>
+            <a href="https://github.com/Waywardfucker/voice_mixer/blob/main/linux/README.md">Открыть руководство по Linux</a>
+          </article>
+        </div>
+      </section>
+
+      <section class="feature-strip" aria-label="Основные функции">
+        <div class="section-wrap feature-inner">
+          <div><span class="feature-glyph" aria-hidden="true">◖</span><span>Шумоподавление и фильтры микрофона</span></div>
+          <div><span class="feature-glyph" aria-hidden="true">∿</span><span>Голоса и эффекты в реальном времени</span></div>
+          <div><span class="feature-glyph" aria-hidden="true">▦</span><span>Soundpad, группы и горячие клавиши</span></div>
+        </div>
+      </section>
+
+      <section class="section-wrap links-section" id="links" aria-labelledby="links-title">
+        <div class="section-heading section-heading-split">
+          <div>
+            <p class="kicker">Видео, проект и поддержка</p>
+            <h2 id="links-title">Откройте ссылку или наведите камеру на QR</h2>
+          </div>
+          <p>Каждый QR-код кликабелен. Ссылка под ним пригодится, если вы читаете страницу с телефона.</p>
+        </div>
+
+        <div class="qr-grid">
+          <article class="qr-item qr-video">
+            <a class="qr-image-link" href="https://www.youtube.com/@VOICEMIXER" aria-label="Открыть YouTube-канал Voice Mixer">
+              <img src="assets/youtube-qr.svg" alt="QR-код YouTube-канала Voice Mixer" width="192" height="192" />
+            </a>
+            <div>
+              <h3>YouTube</h3>
+              <p>Короткие видео и демонстрации приложения.</p>
+              <a class="text-link" href="https://www.youtube.com/@VOICEMIXER">youtube.com/@VOICEMIXER</a>
+            </div>
+          </article>
+
+          <article class="qr-item qr-tiktok">
+            <a class="qr-image-link" href="https://www.tiktok.com/@voice.mixer.wwproject" aria-label="Открыть TikTok Voice Mixer">
+              <img src="assets/tiktok-qr.svg" alt="QR-код TikTok Voice Mixer" width="192" height="192" />
+            </a>
+            <div>
+              <h3>TikTok</h3>
+              <p>Короткие фрагменты и демонстрации.</p>
+              <a class="text-link" href="https://www.tiktok.com/@voice.mixer.wwproject">@voice.mixer.wwproject</a>
+            </div>
+          </article>
+
+          <article class="qr-item qr-project">
+            <a class="qr-image-link" href="https://github.com/Waywardfucker/voice_mixer/releases/latest" aria-label="Открыть последние релизы Voice Mixer">
+              <img src="assets/github-qr.svg" alt="QR-код последних релизов на GitHub" width="192" height="192" />
+            </a>
+            <div>
+              <h3>Исходный код и релизы</h3>
+              <p>Скачать Windows или Linux, проверить SHA-256, посмотреть изменения.</p>
+              <a class="text-link" href="https://github.com/Waywardfucker/voice_mixer/releases/latest">Открыть последний релиз</a>
+            </div>
+          </article>
+
+          <article class="qr-item qr-support" id="support">
+            <a class="qr-image-link" href="https://donatex.gg/donate/waywardfucker" aria-label="Открыть страницу поддержки Voice Mixer на DonateX">
+              <img src="assets/donatex-qr.png" alt="QR-код DonateX для поддержки Voice Mixer" width="192" height="192" />
+            </a>
+            <div>
+              <h3>Поддержать проект</h3>
+              <p>Voice Mixer бесплатный. Поддержка помогает продолжать разработку.</p>
+              <a class="text-link" href="https://donatex.gg/donate/waywardfucker">Открыть DonateX</a>
+            </div>
+          </article>
+        </div>
+
+        <div class="secondary-links">
+          <p>Есть вопрос или нужна прямая связь?</p>
+          <details class="telegram-contact">
+            <summary>Нужен прямой контакт в Telegram?</summary>
+            <div class="telegram-content">
+              <a class="telegram-qr-link" href="https://t.me/waywardFK" aria-label="Написать WaywardFK в Telegram">
+                <img src="assets/telegram-qr.png" alt="QR-код для личного контакта в Telegram" width="136" height="136" loading="lazy" />
+              </a>
+              <p>Telegram — дополнительный способ написать автору. Обновления там выходят редко. <a href="https://t.me/waywardFK">Открыть @waywardFK</a>.</p>
+            </div>
+          </details>
+        </div>
+      </section>
+
+      <section class="deep-dive" aria-labelledby="deep-title">
+        <div class="section-wrap deep-inner">
+          <div>
+            <p class="kicker">Для тех, кто хочет разобраться глубже</p>
+            <h2 id="deep-title">От настроек до аудиопотока</h2>
+            <p>Архитектура захвата, форматы конфигурации, ограничения платформ и сборка из исходников.</p>
+          </div>
+          <div class="deep-links">
+            <a class="button button-secondary" href="https://github.com/Waywardfucker/voice_mixer/blob/main/docs/technical-guide.md">Техническое руководство</a>
+            <a class="quiet-link" href="https://github.com/Waywardfucker/voice_mixer">Репозиторий на GitHub</a>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <footer class="site-footer section-wrap">
+      <a class="brand footer-brand" href="#top">
+        <span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span>
+        <span>Voice Mixer</span>
+      </a>
+      <p>Бесплатный аудиомикшер с открытым исходным кодом.</p>
+      <nav aria-label="Ссылки в подвале">
+        <a href="https://github.com/Waywardfucker/voice_mixer">GitHub</a>
+        <a href="https://www.youtube.com/@VOICEMIXER">YouTube</a>
+        <a href="https://t.me/waywardFK">Telegram · связь с автором</a>
+      </nav>
+    </footer>
+  </body>
+</html>

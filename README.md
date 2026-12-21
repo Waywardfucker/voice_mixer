@@ -6,16 +6,15 @@
 
 **Смешивает голос с микрофона, звук выбранных приложений и Soundpad в один виртуальный микрофон.**
 
-![Version](https://img.shields.io/badge/version-0.8.4-7c5cff?style=flat-square)
+![Version](https://img.shields.io/badge/version-0.9.0-7c5cff?style=flat-square)
 ![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20%7C%20Linux-0078d4?style=flat-square)
 ![Language](https://img.shields.io/badge/rust-stable-f74c00?style=flat-square)
 ![License](https://img.shields.io/badge/license-MIT-2ea043?style=flat-square)
 
-### 👉 [**Скачать voice-mixer.exe**](https://github.com/Waywardfucker/voice_mixer/releases/latest/download/voice-mixer.exe)
+### 👉 [**Скачать для Windows**](https://github.com/Waywardfucker/voice_mixer/releases/latest/download/voice-mixer.exe)
+### 👉 [**Скачать для Linux x86_64**](https://github.com/Waywardfucker/voice_mixer/releases/latest/download/voice-mixer-linux-x86_64.tar.gz)
 
-<sub>Windows 10/11 · установка не нужна · бесплатно · [все версии](https://github.com/Waywardfucker/voice_mixer/releases) · [что нового](https://github.com/Waywardfucker/voice_mixer/releases/latest)</sub>
-
-<sub>Linux x86_64 с PipeWire · [инструкции по установке и настройке](linux/README.md) · [релизы](https://github.com/Waywardfucker/voice_mixer/releases)</sub>
+<sub>Windows 10/11 · Linux x86_64 с PipeWire · [инструкция по Linux](linux/README.md) · бесплатно · [все версии](https://github.com/Waywardfucker/voice_mixer/releases) · [что нового](https://github.com/Waywardfucker/voice_mixer/releases/latest)</sub>
 
 [Возможности](#-возможности) • [Быстрый старт](#-быстрый-старт) • [Настройка](#-настройка) • [Горячие клавиши](#-горячие-клавиши) • [Конфигурация](#-конфигурация) • [Обновления](#-обновления) • [Поддержать](#-поддержать-проект) • [Сборка](#-сборка-из-исходников)
 

@@ -249,9 +249,8 @@ mod tests {
         let stop = Arc::new(AtomicBool::new(false));
         let capture_source = source.clone();
         let capture_stop = stop.clone();
-        let capture = thread::spawn(move || {
-            run(pid, "pw-play", 48_000, capture_source, capture_stop)
-        });
+        let capture =
+            thread::spawn(move || run(pid, "pw-play", 48_000, capture_source, capture_stop));
         thread::sleep(Duration::from_secs(1));
         stop.store(true, Relaxed);
         let capture_result = capture.join().expect("capture thread should not panic");

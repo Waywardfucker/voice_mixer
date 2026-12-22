@@ -53,6 +53,14 @@ async function call(env, path, { method = "GET", body, token, admin } = {}) {
   return worker.fetch(request, env, { waitUntil() {} });
 }
 
+async function callForm(env, path, form, { token, admin } = {}) {
+  const headers = new Headers();
+  if (token) headers.set("authorization", `Bearer ${token}`);
+  if (admin) headers.set("authorization", `Bearer ${env.ADMIN_API_TOKEN}`);
+  const request = new Request(`https://worker.test${path}`, { method: "POST", headers, body: form });
+  return worker.fetch(request, env, { waitUntil() {} });
+}
+
 test("GitHub session, daily launch counts, and function aggregates are account scoped", async () => {
   const ctx = await setup();
   try {
@@ -117,5 +125,147 @@ test("notification publishing requires the admin token and public pages stay bou
     assert.equal(older.hasMore, false);
     const unsafe = await call(ctx.env, "/api/admin/notifications", { method: "POST", admin: true, body: { ...draft, href: "javascript:alert(1)" } });
     assert.equal(unsafe.status, 400);
+  } finally { ctx.restore(); }
+});
+
+test("notifications can be edited and contain Markdown source without HTML execution", async () => {
+  const ctx = await setup();
+  try {
+    const initial = { title: "Первый заголовок", summary: "Анонс", body: "Обычный текст", kind: "release", href: null, pinned: false, published: true };
+    const created = await call(ctx.env, "/api/admin/notifications", { method: "POST", admin: true, body: initial });
+    assert.equal(created.status, 201);
+    const { id } = await created.json();
+
+    const markdown = { ...initial, title: "Обновлено", body: "**Жирный текст**\n\n- Первый пункт\n- Второй пункт" };
+    assert.equal((await call(ctx.env, `/api/admin/notifications/${id}`, { method: "PATCH", admin: true, body: markdown })).status, 200);
+    const page = await (await call(ctx.env, "/api/notifications")).json();
+    assert.equal(page.notifications[0].title, "Обновлено");
+    assert.equal(page.notifications[0].body, markdown.body);
+  } finally { ctx.restore(); }
+});
+
+test("only archived notifications can be permanently deleted", async () => {
+  const ctx = await setup();
+  try {
+    const draft = { title: "В архив", summary: "", body: "Пост", kind: "note", href: null, pinned: false, published: true };
+    const created = await call(ctx.env, "/api/admin/notifications", { method: "POST", admin: true, body: draft });
+    const { id } = await created.json();
+
+    const prematureDelete = await call(ctx.env, `/api/admin/notifications/${id}?permanent=true`, { method: "DELETE", admin: true });
+    assert.equal(prematureDelete.status, 409);
+    assert.equal((await (await call(ctx.env, "/api/notifications")).json()).notifications.length, 1);
+
+    assert.equal((await call(ctx.env, `/api/admin/notifications/${id}`, { method: "DELETE", admin: true })).status, 200);
+    assert.equal((await (await call(ctx.env, "/api/notifications")).json()).notifications.length, 0);
+    assert.equal((await call(ctx.env, `/api/admin/notifications/${id}?permanent=true`, { method: "DELETE", admin: true })).status, 200);
+    assert.equal((await (await call(ctx.env, "/api/admin/notifications", { admin: true })).json()).notifications.length, 0);
+  } finally { ctx.restore(); }
+});
+
+test("ticket conversations are account-authenticated and filter by support status", async () => {
+  const ctx = await setup();
+  try {
+    const login = await call(ctx.env, "/api/auth/session", { method: "POST", body: { accessToken: "gh_test_token_1234567890" } });
+    const { sessionToken } = await login.json();
+    const initial = await call(ctx.env, "/api/tickets", {
+      method: "POST", token: sessionToken,
+      body: { subject: "Нет звука", kind: "bug", body: "После обновления нет звука.\n\n**Проверил выход**." },
+    });
+    assert.equal(initial.status, 201);
+    const { id } = await initial.json();
+
+    assert.equal((await call(ctx.env, "/api/tickets")).status, 401);
+    const open = await (await call(ctx.env, "/api/tickets?state=open", { token: sessionToken })).json();
+    assert.equal(open.tickets.length, 1);
+    assert.equal(open.tickets[0].subject, "Нет звука");
+    assert.equal(open.tickets[0].message_count, 1);
+
+    const adminList = await (await call(ctx.env, "/api/admin/tickets?state=open", { admin: true })).json();
+    assert.equal(adminList.tickets[0].login, "test-user");
+    const detail = await (await call(ctx.env, `/api/tickets/${id}`, { token: sessionToken })).json();
+    assert.equal(detail.messages[0].body, "После обновления нет звука.\n\n**Проверил выход**.");
+
+    assert.equal((await call(ctx.env, `/api/admin/tickets/${id}/messages`, {
+      method: "POST", admin: true, body: { body: "Попробуйте выбрать выходное устройство в настройках." },
+    })).status, 201);
+    assert.equal((await call(ctx.env, `/api/admin/tickets/${id}`, {
+      method: "PATCH", admin: true, body: { state: "in_progress" },
+    })).status, 200);
+    const inProgress = await (await call(ctx.env, "/api/tickets?state=in_progress", { token: sessionToken })).json();
+    assert.equal(inProgress.tickets.length, 1);
+    assert.equal(inProgress.tickets[0].message_count, 2);
+
+    assert.equal((await call(ctx.env, `/api/admin/tickets/${id}`, {
+      method: "PATCH", admin: true, body: { state: "resolved" },
+    })).status, 200);
+    assert.equal((await call(ctx.env, `/api/tickets/${id}/messages`, {
+      method: "POST", token: sessionToken, body: { body: "Решение помогло, спасибо!" },
+    })).status, 201);
+    const reopened = await (await call(ctx.env, "/api/tickets?state=open", { token: sessionToken })).json();
+    assert.equal(reopened.tickets.length, 1);
+    assert.equal(reopened.tickets[0].message_count, 3);
+  } finally { ctx.restore(); }
+});
+
+test("users can attach validated files to tickets and only owners or admins can download them", async () => {
+  const ctx = await setup();
+  try {
+    const login = await call(ctx.env, "/api/auth/session", { method: "POST", body: { accessToken: "gh_test_token_1234567890" } });
+    const { sessionToken } = await login.json();
+    const form = new FormData();
+    form.set("subject", "Проблема со звуком");
+    form.set("kind", "bug");
+    form.set("body", "Прикладываю скриншот.");
+    form.append("files", new Blob([Uint8Array.from([137, 80, 78, 71, 13, 10, 26, 10])], { type: "image/png" }), "screen.png");
+    const created = await callForm(ctx.env, "/api/tickets", form, { token: sessionToken });
+    assert.equal(created.status, 201);
+    const { id } = await created.json();
+    const detail = await (await call(ctx.env, `/api/tickets/${id}`, { token: sessionToken })).json();
+    assert.equal(detail.messages[0].attachments.length, 1);
+    const attachment = detail.messages[0].attachments[0];
+    assert.equal(attachment.name, "screen.png");
+    assert.equal((await call(ctx.env, `/api/tickets/${id}/attachments/${attachment.id}`)).status, 401);
+    const download = await worker.fetch(new Request(`https://worker.test/api/tickets/${id}/attachments/${attachment.id}`, {
+      headers: { authorization: `Bearer ${sessionToken}` },
+    }), ctx.env, { waitUntil() {} });
+    assert.equal(download.status, 200);
+    assert.equal(download.headers.get("content-type"), "image/png");
+    assert.equal(new Uint8Array(await download.arrayBuffer()).length, 8);
+    const removed = await call(ctx.env, `/api/admin/tickets/${id}`, { method: "DELETE", admin: true });
+    assert.equal(removed.status, 200);
+    assert.equal((await call(ctx.env, `/api/tickets/${id}`, { token: sessionToken })).status, 404);
+
+    const invalid = new FormData();
+    invalid.set("subject", "Bad"); invalid.set("kind", "bug"); invalid.set("body", "Bad file");
+    invalid.append("files", new Blob(["<script>"] , { type: "text/html" }), "bad.html");
+    assert.equal((await callForm(ctx.env, "/api/tickets", invalid, { token: sessionToken })).status, 400);
+  } finally { ctx.restore(); }
+});
+
+test("admin can upload post images and public media only resolves while attached to a published post", async () => {
+  const ctx = await setup();
+  try {
+    const upload = new FormData();
+    upload.append("file", new Blob([Uint8Array.from([137, 80, 78, 71, 13, 10, 26, 10])], { type: "image/png" }), "cover.png");
+    assert.equal((await callForm(ctx.env, "/api/admin/post-media", upload)).status, 401);
+    const uploaded = await callForm(ctx.env, "/api/admin/post-media", upload, { admin: true });
+    assert.equal(uploaded.status, 201);
+    const media = await uploaded.json();
+    const draft = { title: "Пост с изображением", summary: "", body: "Текст новости", kind: "note", href: null, pinned: false, published: true, mediaIds: [media.id] };
+    assert.equal((await call(ctx.env, "/api/admin/notifications", { method: "POST", admin: true, body: draft })).status, 201);
+    const page = await (await call(ctx.env, "/api/notifications")).json();
+    assert.equal(page.notifications[0].media[0].name, "cover.png");
+    assert.equal(page.notifications[0].media[0].mediaType, "image/png");
+    const image = await worker.fetch(new Request(`https://worker.test${page.notifications[0].media[0].url}`), ctx.env, { waitUntil() {} });
+    assert.equal(image.status, 200);
+    assert.equal(image.headers.get("content-type"), "image/png");
+
+    const invalid = { ...draft, title: "bad", mediaIds: [9999] };
+    assert.equal((await call(ctx.env, "/api/admin/notifications", { method: "POST", admin: true, body: invalid })).status, 400);
+    await call(ctx.env, `/api/admin/notifications/1`, { method: "PATCH", admin: true, body: { ...draft, published: false } });
+    assert.equal((await worker.fetch(new Request(`https://worker.test/api/media/${media.id}`), ctx.env, { waitUntil() {} })).status, 404);
+    assert.equal((await call(ctx.env, `/api/admin/post-media/${media.id}`, { method: "DELETE", admin: true })).status, 409);
+    await call(ctx.env, `/api/admin/notifications/1`, { method: "PATCH", admin: true, body: { ...draft, published: false, mediaIds: [] } });
+    assert.equal((await call(ctx.env, `/api/admin/post-media/${media.id}`, { method: "DELETE", admin: true })).status, 200);
   } finally { ctx.restore(); }
 });

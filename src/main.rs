@@ -14,6 +14,7 @@ mod seasonal_time;
 mod soundpad;
 #[cfg(windows)]
 mod start_menu;
+mod support;
 mod telemetry;
 mod update;
 mod voice;
@@ -297,6 +298,7 @@ enum Tab {
     Recap,
     Donate,
     News,
+    Support,
 }
 
 /// Что сейчас назначается: ждём нажатие сочетания клавиш.
@@ -764,7 +766,7 @@ fn collection_message(started: &str) -> String {
     )
 }
 
-fn navigation_items() -> [(Tab, &'static str); 6] {
+fn navigation_items() -> [(Tab, &'static str); 7] {
     [
         (Tab::Mixer, "Микшер"),
         (Tab::Mic, "Микрофон"),
@@ -772,6 +774,7 @@ fn navigation_items() -> [(Tab, &'static str); 6] {
         (Tab::Pad, "Soundpad"),
         (Tab::Binds, "Бинды"),
         (Tab::Settings, "Настройки"),
+        (Tab::Support, "Обращения"),
     ]
 }
 
@@ -786,6 +789,7 @@ fn tab_title(tab: Tab) -> &'static str {
         Tab::Recap => "Итоги года",
         Tab::Donate => "Поддержать",
         Tab::News => "Новости",
+        Tab::Support => "Обращения",
     }
 }
 
@@ -982,6 +986,7 @@ struct App {
     telemetry: telemetry::Reporter,
     reported_error_codes: HashSet<&'static str>,
     auth: auth::AuthManager,
+    support_center: support::SupportCenter,
     resume_running: bool,
     authenticated: bool,
 }
@@ -1011,6 +1016,7 @@ impl App {
             Tab::Recap => "mixer",
             Tab::Donate => "donations",
             Tab::News => "notifications",
+            Tab::Support => "notifications",
         };
         self.telemetry.record_feature(feature);
     }
@@ -1258,6 +1264,7 @@ impl App {
             telemetry: telemetry::Reporter::new(&telemetry_last_day),
             reported_error_codes: HashSet::new(),
             auth: auth::AuthManager::empty_for_tests(),
+            support_center: support::SupportCenter::default(),
             resume_running: false,
             authenticated: false,
         }
@@ -1795,6 +1802,10 @@ impl App {
             Tab::Recap => self.ui_year_recap(ui),
             Tab::Donate => self.ui_donate(ui),
             Tab::News => self.ui_notifications(ui),
+            Tab::Support => {
+                let token = self.auth.token();
+                self.support_center.ui(ui, token.as_deref());
+            }
         }
     }
 
@@ -4033,6 +4044,8 @@ impl eframe::App for App {
         self.was_visible = visible;
         if visible {
             self.notifications.start_if_needed();
+            let token = self.auth.token();
+            self.support_center.poll(ctx, token.as_deref());
         }
         if visible && self.tab == Tab::Donate {
             self.donate.start_if_needed();
@@ -4762,6 +4775,18 @@ fn nav_icon(p: &egui::Painter, c: egui::Pos2, tab: Tab, color: Color32) {
             line((1.0, -4.0), (3.0, -1.0));
             line((3.0, -1.0), (4.0, 3.0));
             line((-5.0, 4.0), (5.0, 4.0));
+        }
+        Tab::Support => {
+            p.rect_stroke(
+                egui::Rect::from_center_size(c, vec2(14.0, 10.0)),
+                3.0,
+                stroke,
+            );
+            line((-4.0, 5.0), (-6.0, 8.0));
+            line((-6.0, 8.0), (-1.0, 5.0));
+            for x in [-3.0, 0.0, 3.0] {
+                p.circle_filled(c + vec2(x, 0.0), 0.8, color);
+            }
         }
     }
 }
@@ -5705,6 +5730,7 @@ mod layout_tests {
                 Tab::Recap,
                 Tab::Donate,
                 Tab::News,
+                Tab::Support,
             ] {
                 let ctx = egui::Context::default();
                 apply_style(&ctx);

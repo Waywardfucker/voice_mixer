@@ -166,7 +166,7 @@ async function notificationApi(request, env, url) {
       return privateJson({ error: "invalid_cursor" }, 400);
     }
     const whereCursor = Number.isSafeInteger(before) && before > 0 ? " AND id < ?" : "";
-    const query = `SELECT id, title, summary, body, kind, href, pinned, created_at
+    const query = `SELECT id, title, summary, body, kind, href, pinned, media, created_at
       FROM notifications WHERE published = 1 AND archived = 0${whereCursor}
       ORDER BY id DESC LIMIT ?`;
     const stmt = env.DB.prepare(query);
@@ -175,7 +175,7 @@ async function notificationApi(request, env, url) {
       : await stmt.bind(limit + 1).all();
     const rows = result.results || [];
     const hasMore = rows.length > limit;
-    const notifications = rows.slice(0, limit).map((row) => ({
+    const notifications = await Promise.all(rows.slice(0, limit).map(async (row) => ({
       id: row.id,
       title: row.title,
       summary: row.summary,
@@ -183,18 +183,56 @@ async function notificationApi(request, env, url) {
       kind: row.kind,
       href: row.href,
       pinned: Boolean(row.pinned),
+      media: await mediaForIds(env, safeMediaJson(row.media)),
       createdAt: new Date(Number(row.created_at) * 1000).toISOString(),
-    }));
+    })));
     return privateJson({ notifications, hasMore });
   }
 
   if (!url.pathname.startsWith("/api/admin/")) return null;
   if (!adminAuthorized(request, env)) return privateJson({ error: "unauthorized" }, 401);
+  if (url.pathname === "/api/admin/post-media" && request.method === "POST") {
+    const length = Number(request.headers.get("content-length") || 0);
+    if (length > POST_IMAGE_LIMIT + 32_000) return privateJson({ error: "file_too_large" }, 413);
+    let form;
+    try { form = await request.formData(); } catch { return privateJson({ error: "invalid_upload" }, 400); }
+    const file = form.get("file");
+    const mediaType = String(file?.type || "").toLowerCase();
+    if (!file || typeof file.arrayBuffer !== "function" || !IMAGE_TYPES.has(mediaType)) {
+      return privateJson({ error: "unsupported_file_type" }, 415);
+    }
+    if (file.size < 1 || file.size > POST_IMAGE_LIMIT) return privateJson({ error: "file_too_large" }, 413);
+    const data = new Uint8Array(await file.arrayBuffer());
+    if (!validImageData(data, mediaType)) return privateJson({ error: "invalid_image" }, 400);
+    const result = await env.DB.prepare(
+      "INSERT INTO post_media (original_name, media_type, size, data, created_at) VALUES (?, ?, ?, ?, ?) RETURNING id",
+    ).bind(safeUploadName(file.name), mediaType, data.length, data, Math.floor(Date.now() / 1000)).first();
+    return privateJson({ id: result?.id, name: safeUploadName(file.name), mediaType, size: data.length }, 201);
+  }
+  const adminMedia = url.pathname.match(/^\/api\/admin\/post-media\/(\d+)$/);
+  if (adminMedia && request.method === "GET") {
+    const row = await env.DB.prepare("SELECT id, original_name, media_type, size, data FROM post_media WHERE id = ?")
+      .bind(Number(adminMedia[1])).first();
+    return row ? attachmentResponse(row) : privateJson({ error: "media_not_found" }, 404);
+  }
+  if (adminMedia && request.method === "DELETE") {
+    const id = Number(adminMedia[1]);
+    const rows = await env.DB.prepare("SELECT media FROM notifications").all();
+    if ((rows.results || []).some((row) => safeMediaJson(row.media).includes(id))) {
+      return privateJson({ error: "media_in_use" }, 409);
+    }
+    const result = await env.DB.prepare("DELETE FROM post_media WHERE id = ?").bind(id).run();
+    return result.meta?.changes ? privateJson({ deleted: true }) : privateJson({ error: "media_not_found" }, 404);
+  }
   if (url.pathname === "/api/admin/notifications" && request.method === "GET") {
     const result = await env.DB.prepare(
-      "SELECT id, title, summary, body, kind, href, pinned, published, archived, created_at FROM notifications ORDER BY id DESC LIMIT 500",
+      "SELECT id, title, summary, body, kind, href, pinned, media, published, archived, created_at FROM notifications ORDER BY id DESC LIMIT 500",
     ).all();
-    return privateJson({ notifications: result.results || [] });
+    const notifications = await Promise.all((result.results || []).map(async (row) => ({
+      ...row,
+      media: await mediaForIds(env, safeMediaJson(row.media)),
+    })));
+    return privateJson({ notifications });
   }
 
   if (url.pathname === "/api/admin/notifications" && request.method === "POST") {
@@ -204,15 +242,18 @@ async function notificationApi(request, env, url) {
     const summary = validText(input.summary ?? "", 280, true);
     const body = validText(input.body, 16000);
     const href = validHref(input.href);
+    const mediaIds = validMediaIds(input.mediaIds);
     const kind = ["note", "important", "release", "community"].includes(input.kind) ? input.kind : null;
-    if (!title || summary === null || !body || href === undefined || !kind ||
+    if (!title || summary === null || !body || href === undefined || !kind || mediaIds === null ||
         typeof input.pinned !== "boolean" || typeof input.published !== "boolean") {
       return privateJson({ error: "invalid_notification" }, 400);
     }
+    const media = await mediaForIds(env, mediaIds);
+    if (media.length !== mediaIds.length) return privateJson({ error: "invalid_media" }, 400);
     const now = Math.floor(Date.now() / 1000);
     const result = await env.DB.prepare(
-      "INSERT INTO notifications (title, summary, body, kind, href, pinned, published, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
-    ).bind(title, summary, body, kind, href, Number(input.pinned), Number(input.published), now, now).first();
+      "INSERT INTO notifications (title, summary, body, kind, href, pinned, media, published, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
+    ).bind(title, summary, body, kind, href, Number(input.pinned), JSON.stringify(mediaIds), Number(input.published), now, now).first();
     return privateJson({ id: result?.id }, 201);
   }
 
@@ -221,24 +262,48 @@ async function notificationApi(request, env, url) {
     const id = Number(match[1]);
     if (!Number.isSafeInteger(id) || id < 1) return privateJson({ error: "invalid_id" }, 400);
     if (request.method === "DELETE") {
+      const current = await env.DB.prepare("SELECT archived FROM notifications WHERE id = ?")
+        .bind(id).first();
+      if (!current) return privateJson({ error: "notification_not_found" }, 404);
+      if (url.searchParams.get("permanent") === "true") {
+        if (!current.archived) return privateJson({ error: "archive_before_delete" }, 409);
+        await env.DB.prepare("DELETE FROM notifications WHERE id = ? AND archived = 1").bind(id).run();
+        return privateJson({ deleted: true });
+      }
       await env.DB.prepare("UPDATE notifications SET archived = 1, updated_at = ? WHERE id = ?")
         .bind(Math.floor(Date.now() / 1000), id).run();
       return privateJson({ ok: true });
     }
     const input = await readJson(request);
     if (!input) return privateJson({ error: "invalid_json" }, 400);
+    if (typeof input.archived === "boolean" && !Object.hasOwn(input, "title")) {
+      const result = await env.DB.prepare("UPDATE notifications SET archived = ?, updated_at = ? WHERE id = ?")
+        .bind(Number(input.archived), Math.floor(Date.now() / 1000), id).run();
+      if (!result.meta?.changes) return privateJson({ error: "notification_not_found" }, 404);
+      return privateJson({ ok: true });
+    }
     const title = validText(input.title, 120);
     const summary = validText(input.summary ?? "", 280, true);
     const body = validText(input.body, 16000);
     const href = validHref(input.href);
+    const existing = await env.DB.prepare("SELECT media FROM notifications WHERE id = ?").bind(id).first();
+    const mediaIds = input.mediaIds === undefined
+      ? safeMediaJson(existing?.media)
+      : validMediaIds(input.mediaIds);
     const kind = ["note", "important", "release", "community"].includes(input.kind) ? input.kind : null;
-    if (!title || summary === null || !body || href === undefined || !kind ||
-        typeof input.pinned !== "boolean" || typeof input.published !== "boolean") {
+    const archived = input.archived === undefined ? null : input.archived;
+    if (!title || summary === null || !body || href === undefined || !kind || mediaIds === null ||
+        typeof input.pinned !== "boolean" || typeof input.published !== "boolean" ||
+        (archived !== null && typeof archived !== "boolean")) {
       return privateJson({ error: "invalid_notification" }, 400);
     }
-    await env.DB.prepare(
-      "UPDATE notifications SET title = ?, summary = ?, body = ?, kind = ?, href = ?, pinned = ?, published = ?, updated_at = ? WHERE id = ?",
-    ).bind(title, summary, body, kind, href, Number(input.pinned), Number(input.published), Math.floor(Date.now() / 1000), id).run();
+    const media = await mediaForIds(env, mediaIds);
+    if (media.length !== mediaIds.length) return privateJson({ error: "invalid_media" }, 400);
+    const result = await env.DB.prepare(
+      "UPDATE notifications SET title = ?, summary = ?, body = ?, kind = ?, href = ?, pinned = ?, media = ?, published = ?, archived = COALESCE(?, archived), updated_at = ? WHERE id = ?",
+    ).bind(title, summary, body, kind, href, Number(input.pinned), JSON.stringify(mediaIds), Number(input.published),
+      archived === null ? null : Number(archived), Math.floor(Date.now() / 1000), id).run();
+    if (!result.meta?.changes) return privateJson({ error: "notification_not_found" }, 404);
     return privateJson({ ok: true });
   }
 
@@ -297,6 +362,308 @@ async function notificationApi(request, env, url) {
       .bind(input.state, Number(errorMatch[1])).run();
     return privateJson({ ok: true });
   }
+  return privateJson({ error: "not_found" }, 404);
+}
+
+const TICKET_STATES = new Set(["open", "in_progress", "resolved"]);
+const TICKET_KINDS = new Set(["bug", "question", "idea", "other"]);
+
+function validTicketFilter(url) {
+  const state = url.searchParams.get("state") || "all";
+  return state === "all" || TICKET_STATES.has(state) ? state : null;
+}
+
+const TICKET_LIST_FIELDS = `
+  t.id, t.subject, t.kind, t.state, t.created_at, t.updated_at,
+  t.login, t.github_id,
+  (SELECT body FROM support_messages WHERE ticket_id = t.id ORDER BY id DESC LIMIT 1) AS last_message,
+  (SELECT COUNT(*) FROM support_messages WHERE ticket_id = t.id) AS message_count`;
+
+async function ticketMessages(env, id) {
+  const result = await env.DB.prepare(
+    `SELECT m.id, m.sender_type, m.sender_login, m.body, m.created_at,
+      a.id AS attachment_id, a.original_name, a.media_type, a.size
+      FROM support_messages m LEFT JOIN ticket_attachments a ON a.message_id = m.id
+      WHERE m.ticket_id = ? ORDER BY m.id ASC, a.id ASC`,
+  ).bind(id).all();
+  const messages = new Map();
+  for (const row of result.results || []) {
+    let message = messages.get(row.id);
+    if (!message) {
+      message = {
+        id: row.id,
+        sender_type: row.sender_type,
+        sender_login: row.sender_login,
+        body: row.body,
+        created_at: row.created_at,
+        attachments: [],
+      };
+      messages.set(row.id, message);
+    }
+    if (row.attachment_id) {
+      message.attachments.push({
+        id: row.attachment_id,
+        name: row.original_name,
+        media_type: row.media_type,
+        size: row.size,
+      });
+    }
+  }
+  return [...messages.values()];
+}
+
+const TICKET_FILE_LIMIT = 1024 * 1024;
+const TICKET_FILES_MAX = 4;
+const POST_IMAGE_LIMIT = 1024 * 1024;
+const IMAGE_TYPES = new Set(["image/png", "image/jpeg", "image/webp", "image/gif"]);
+const TICKET_FILE_TYPES = new Set([...IMAGE_TYPES, "text/plain", "application/pdf"]);
+
+function safeMediaJson(value) {
+  try {
+    const ids = JSON.parse(value || "[]");
+    return Array.isArray(ids) ? ids.filter((id) => Number.isSafeInteger(id) && id > 0).slice(0, 4) : [];
+  } catch { return []; }
+}
+
+function validMediaIds(value) {
+  if (value === undefined) return [];
+  if (!Array.isArray(value) || value.length > 4) return null;
+  return value.every((id) => Number.isSafeInteger(id) && id > 0) && new Set(value).size === value.length ? value : null;
+}
+
+async function mediaForIds(env, ids) {
+  if (!ids.length) return [];
+  const result = await env.DB.prepare(
+    `SELECT id, original_name AS name, media_type AS mediaType, size FROM post_media WHERE id IN (${ids.map(() => "?").join(",")})`,
+  ).bind(...ids).all();
+  const byId = new Map((result.results || []).map((row) => [row.id, row]));
+  return ids.map((id) => byId.get(id)).filter(Boolean).map((row) => ({ ...row, url: `/api/media/${row.id}` }));
+}
+
+function safeUploadName(value) {
+  const name = String(value || "attachment").split(/[\\/]/).pop().replace(/[\u0000-\u001f\u007f]/g, "").trim();
+  return name.slice(0, 120) || "attachment";
+}
+
+function validImageData(bytes, mediaType) {
+  if (mediaType === "image/png") return bytes.length >= 8 && [137, 80, 78, 71, 13, 10, 26, 10].every((b, i) => bytes[i] === b);
+  if (mediaType === "image/jpeg") return bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff;
+  if (mediaType === "image/gif") return bytes.length >= 6 && String.fromCharCode(...bytes.slice(0, 3)) === "GIF";
+  if (mediaType === "image/webp") return bytes.length >= 12 && String.fromCharCode(...bytes.slice(0, 4)) === "RIFF" && String.fromCharCode(...bytes.slice(8, 12)) === "WEBP";
+  return false;
+}
+
+async function readTicketInput(request) {
+  const length = Number(request.headers.get("content-length") || 0);
+  if (length > TICKET_FILE_LIMIT * TICKET_FILES_MAX + 32_000) return null;
+  const type = request.headers.get("content-type") || "";
+  if (type.toLowerCase().startsWith("multipart/form-data")) {
+    try {
+      const form = await request.formData();
+      return {
+        subject: form.get("subject"),
+        kind: form.get("kind"),
+        body: form.get("body"),
+        files: form.getAll("files").filter((file) => file && typeof file.arrayBuffer === "function"),
+      };
+    } catch { return null; }
+  }
+  const input = await readJson(request);
+  return input ? { ...input, files: [] } : null;
+}
+
+async function prepareTicketFiles(files) {
+  if (files.length > TICKET_FILES_MAX) return false;
+  let total = 0;
+  const prepared = [];
+  for (const file of files) {
+    const mediaType = String(file.type || "").toLowerCase();
+    if (!TICKET_FILE_TYPES.has(mediaType) || file.size < 1 || file.size > TICKET_FILE_LIMIT) return false;
+    total += file.size;
+    if (total > TICKET_FILES_MAX * TICKET_FILE_LIMIT) return false;
+    const data = new Uint8Array(await file.arrayBuffer());
+    if (IMAGE_TYPES.has(mediaType) && !validImageData(data, mediaType)) return false;
+    if (mediaType === "application/pdf" && String.fromCharCode(...data.slice(0, 5)) !== "%PDF-") return false;
+    prepared.push({ file, mediaType, data });
+  }
+  return prepared;
+}
+
+async function saveTicketFiles(env, ticketId, messageId, files, now) {
+  for (const { file, mediaType, data } of files) {
+    await env.DB.prepare(
+      "INSERT INTO ticket_attachments (ticket_id, message_id, original_name, media_type, size, data, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+    ).bind(ticketId, messageId, safeUploadName(file.name), mediaType, data.length, data, now).run();
+  }
+  return true;
+}
+
+function attachmentResponse(row) {
+  const filename = encodeURIComponent(safeUploadName(row.original_name)).replace(/'/g, "%27");
+  const inline = IMAGE_TYPES.has(row.media_type) ? "inline" : "attachment";
+  return new Response(row.data, {
+    headers: {
+      "content-type": row.media_type,
+      "content-disposition": `${inline}; filename*=UTF-8''${filename}`,
+      "content-length": String(row.size),
+      "cache-control": "private, no-store",
+      "x-content-type-options": "nosniff",
+      "access-control-allow-origin": "*",
+      "access-control-allow-methods": "GET, OPTIONS",
+      "access-control-allow-headers": "authorization, content-type",
+    },
+  });
+}
+
+async function postMediaApi(request, env, url) {
+  const match = url.pathname.match(/^\/api\/media\/(\d+)$/);
+  if (!match) return null;
+  if (request.method !== "GET") return privateJson({ error: "method_not_allowed" }, 405);
+  if (!env.DB) return privateJson({ error: "storage_not_configured" }, 503);
+  const id = Number(match[1]);
+  if (!Number.isSafeInteger(id) || id < 1) return privateJson({ error: "invalid_id" }, 400);
+  const rows = await env.DB.prepare("SELECT media FROM notifications WHERE published = 1 AND archived = 0 LIMIT 1000").all();
+  const isPublished = (rows.results || []).some((row) => safeMediaJson(row.media).includes(id));
+  if (!isPublished) return privateJson({ error: "media_not_found" }, 404);
+  const media = await env.DB.prepare("SELECT id, original_name, media_type, size, data FROM post_media WHERE id = ?")
+    .bind(id).first();
+  return media ? attachmentResponse(media) : privateJson({ error: "media_not_found" }, 404);
+}
+
+async function ticketApi(request, env, url) {
+  if (!env.DB) return privateJson({ error: "storage_not_configured" }, 503);
+  const admin = url.pathname === "/api/admin/tickets" || url.pathname.startsWith("/api/admin/tickets/");
+  const userRoute = url.pathname === "/api/tickets" || url.pathname.startsWith("/api/tickets/");
+  if (!admin && !userRoute) return null;
+
+  let user = null;
+  if (admin) {
+    if (!adminAuthorized(request, env)) return privateJson({ error: "unauthorized" }, 401);
+  } else {
+    user = await sessionUser(request, env);
+    if (!user) return privateJson({ error: "unauthorized" }, 401);
+  }
+
+  if (url.pathname === "/api/tickets") {
+    if (request.method === "GET") {
+      const state = validTicketFilter(url);
+      if (!state) return privateJson({ error: "invalid_state" }, 400);
+      const whereState = state === "all" ? "" : " AND t.state = ?";
+      const values = state === "all" ? [user.github_id] : [user.github_id, state];
+      const result = await env.DB.prepare(
+        `SELECT ${TICKET_LIST_FIELDS} FROM support_tickets t WHERE t.github_id = ?${whereState} ORDER BY t.updated_at DESC LIMIT 100`,
+      ).bind(...values).all();
+      return privateJson({ tickets: result.results || [] });
+    }
+    if (request.method !== "POST") return privateJson({ error: "method_not_allowed" }, 405);
+    const input = await readTicketInput(request);
+    if (!input) return privateJson({ error: "invalid_upload" }, 400);
+    const subject = validText(input.subject, 160);
+    const body = validText(input.body, 12000);
+    const kind = TICKET_KINDS.has(input.kind) ? input.kind : null;
+    if (!subject || !body || !kind) return privateJson({ error: "invalid_ticket" }, 400);
+    const files = await prepareTicketFiles(input.files);
+    if (files === false) return privateJson({ error: "invalid_attachment" }, 400);
+    const now = Math.floor(Date.now() / 1000);
+    const ticket = await env.DB.prepare(
+      "INSERT INTO support_tickets (github_id, login, subject, kind, state, created_at, updated_at) VALUES (?, ?, ?, ?, 'open', ?, ?) RETURNING id",
+    ).bind(user.github_id, user.login, subject, kind, now, now).first();
+    if (!ticket?.id) return privateJson({ error: "ticket_create_failed" }, 500);
+    await env.DB.prepare(
+      "INSERT INTO support_messages (ticket_id, sender_type, sender_id, sender_login, body, created_at) VALUES (?, 'user', ?, ?, ?, ?)",
+    ).bind(ticket.id, user.github_id, user.login, body, now).run();
+    const firstMessage = await env.DB.prepare("SELECT id FROM support_messages WHERE ticket_id = ? ORDER BY id DESC LIMIT 1").bind(ticket.id).first();
+    await saveTicketFiles(env, ticket.id, firstMessage.id, files, now);
+    return privateJson({ id: ticket.id, state: "open" }, 201);
+  }
+
+  if (admin && url.pathname === "/api/admin/tickets") {
+    if (request.method !== "GET") return privateJson({ error: "method_not_allowed" }, 405);
+    const state = validTicketFilter(url);
+    if (!state) return privateJson({ error: "invalid_state" }, 400);
+    const whereState = state === "all" ? "" : " WHERE t.state = ?";
+    const stmt = env.DB.prepare(
+      `SELECT ${TICKET_LIST_FIELDS} FROM support_tickets t${whereState} ORDER BY t.updated_at DESC LIMIT 200`,
+    );
+    const result = state === "all" ? await stmt.all() : await stmt.bind(state).all();
+    return privateJson({ tickets: result.results || [] });
+  }
+
+  const attachmentMatch = url.pathname.match(/^\/api\/(admin\/)?tickets\/(\d+)\/attachments\/(\d+)$/);
+  if (attachmentMatch && request.method === "GET") {
+    const ticketId = Number(attachmentMatch[2]);
+    const attachmentId = Number(attachmentMatch[3]);
+    const ticket = admin
+      ? await env.DB.prepare("SELECT id FROM support_tickets WHERE id = ?").bind(ticketId).first()
+      : await env.DB.prepare("SELECT id FROM support_tickets WHERE id = ? AND github_id = ?").bind(ticketId, user.github_id).first();
+    if (!ticket) return privateJson({ error: "ticket_not_found" }, 404);
+    const row = await env.DB.prepare(
+      "SELECT id, original_name, media_type, size, data FROM ticket_attachments WHERE id = ? AND ticket_id = ?",
+    ).bind(attachmentId, ticketId).first();
+    return row ? attachmentResponse(row) : privateJson({ error: "attachment_not_found" }, 404);
+  }
+
+  const adminReply = url.pathname.match(/^\/api\/admin\/tickets\/(\d+)\/messages$/);
+  const userReply = url.pathname.match(/^\/api\/tickets\/(\d+)\/messages$/);
+  if (adminReply || userReply) {
+    if (request.method !== "POST") return privateJson({ error: "method_not_allowed" }, 405);
+    const id = Number((adminReply || userReply)[1]);
+    if (!Number.isSafeInteger(id) || id < 1) return privateJson({ error: "invalid_id" }, 400);
+    const ticket = admin
+      ? await env.DB.prepare("SELECT id, state FROM support_tickets WHERE id = ?").bind(id).first()
+      : await env.DB.prepare("SELECT id, state FROM support_tickets WHERE id = ? AND github_id = ?")
+        .bind(id, user.github_id).first();
+    if (!ticket) return privateJson({ error: "ticket_not_found" }, 404);
+    const input = await readTicketInput(request);
+    const body = validText(input?.body, 12000);
+    if (!body) return privateJson({ error: "invalid_message" }, 400);
+    const files = await prepareTicketFiles(input.files);
+    if (files === false) return privateJson({ error: "invalid_attachment" }, 400);
+    const senderType = admin ? "admin" : "user";
+    const senderId = admin ? "admin" : user.github_id;
+    const senderLogin = admin ? "Разработчик" : user.login;
+    const now = Math.floor(Date.now() / 1000);
+    await env.DB.prepare(
+      "INSERT INTO support_messages (ticket_id, sender_type, sender_id, sender_login, body, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+    ).bind(id, senderType, senderId, senderLogin, body, now).run();
+    const newMessage = await env.DB.prepare("SELECT id FROM support_messages WHERE ticket_id = ? ORDER BY id DESC LIMIT 1").bind(id).first();
+    await saveTicketFiles(env, id, newMessage.id, files, now);
+    const state = !admin && ticket.state === "resolved" ? "open" : ticket.state;
+    await env.DB.prepare("UPDATE support_tickets SET state = ?, updated_at = ? WHERE id = ?")
+      .bind(state, now, id).run();
+    return privateJson({ ok: true, state }, 201);
+  }
+
+  const adminTicket = url.pathname.match(/^\/api\/admin\/tickets\/(\d+)$/);
+  const userTicket = url.pathname.match(/^\/api\/tickets\/(\d+)$/);
+  if (adminTicket || userTicket) {
+    const id = Number((adminTicket || userTicket)[1]);
+    if (!Number.isSafeInteger(id) || id < 1) return privateJson({ error: "invalid_id" }, 400);
+    if (request.method === "GET") {
+      const ticket = admin
+        ? await env.DB.prepare(`SELECT ${TICKET_LIST_FIELDS} FROM support_tickets t WHERE t.id = ?`).bind(id).first()
+        : await env.DB.prepare(`SELECT ${TICKET_LIST_FIELDS} FROM support_tickets t WHERE t.id = ? AND t.github_id = ?`)
+          .bind(id, user.github_id).first();
+      if (!ticket) return privateJson({ error: "ticket_not_found" }, 404);
+      return privateJson({ ticket, messages: await ticketMessages(env, id) });
+    }
+    if (admin && request.method === "DELETE") {
+      const ticket = await env.DB.prepare("SELECT id FROM support_tickets WHERE id = ?").bind(id).first();
+      if (!ticket) return privateJson({ error: "ticket_not_found" }, 404);
+      await env.DB.prepare("DELETE FROM ticket_attachments WHERE ticket_id = ?").bind(id).run();
+      await env.DB.prepare("DELETE FROM support_messages WHERE ticket_id = ?").bind(id).run();
+      await env.DB.prepare("DELETE FROM support_tickets WHERE id = ?").bind(id).run();
+      return privateJson({ deleted: true });
+    }
+    if (!admin || request.method !== "PATCH") return privateJson({ error: "method_not_allowed" }, 405);
+    const input = await readJson(request);
+    if (!TICKET_STATES.has(input?.state)) return privateJson({ error: "invalid_state" }, 400);
+    const result = await env.DB.prepare("UPDATE support_tickets SET state = ?, updated_at = ? WHERE id = ?")
+      .bind(input.state, Math.floor(Date.now() / 1000), id).run();
+    if (!result.meta?.changes) return privateJson({ error: "ticket_not_found" }, 404);
+    return privateJson({ ok: true, state: input.state });
+  }
+
   return privateJson({ error: "not_found" }, 404);
 }
 
@@ -450,6 +817,15 @@ export default {
     }
     const url = new URL(request.url);
     if (url.pathname === "/api/auth/session") return authApi(request, env);
+    if (url.pathname.startsWith("/api/media/")) {
+      const result = await postMediaApi(request, env, url);
+      return result || privateJson({ error: "not_found" }, 404);
+    }
+    if (url.pathname === "/api/tickets" || url.pathname.startsWith("/api/tickets/") ||
+        url.pathname === "/api/admin/tickets" || url.pathname.startsWith("/api/admin/tickets/")) {
+      const result = await ticketApi(request, env, url);
+      return result || privateJson({ error: "not_found" }, 404);
+    }
     if (url.pathname === "/api/notifications" || url.pathname.startsWith("/api/admin/")) {
       const result = await notificationApi(request, env, url);
       return result || privateJson({ error: "not_found" }, 404);

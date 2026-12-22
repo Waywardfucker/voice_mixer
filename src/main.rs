@@ -1810,7 +1810,8 @@ impl App {
     }
 
     fn ui_notifications(&mut self, ui: &mut egui::Ui) {
-        if self.notifications.ui(ui) {
+        let token = self.auth.token();
+        if self.notifications.ui(ui, token.as_deref()) {
             self.cfg.notification_read_ids = self.notifications.read_ids();
         }
     }
@@ -4043,8 +4044,8 @@ impl eframe::App for App {
         }
         self.was_visible = visible;
         if visible {
-            self.notifications.start_if_needed();
             let token = self.auth.token();
+            self.notifications.start_if_needed(token.as_deref());
             self.support_center.poll(ctx, token.as_deref());
         }
         if visible && self.tab == Tab::Donate {

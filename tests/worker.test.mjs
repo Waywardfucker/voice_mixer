@@ -152,6 +152,35 @@ test("notifications can be edited and contain Markdown source without HTML execu
   } finally { ctx.restore(); }
 });
 
+test("published posts accept account-scoped reactions and cap each user at three", async () => {
+  const ctx = await setup();
+  try {
+    const post = { title: "Новая запись", summary: "Анонс", body: "Текст", kind: "community", href: null, pinned: false, published: true };
+    const created = await call(ctx.env, "/api/admin/notifications", { method: "POST", admin: true, body: post });
+    const { id } = await created.json();
+    const login = await call(ctx.env, "/api/auth/session", { method: "POST", body: { accessToken: "gh_test_token_1234567890" } });
+    const { sessionToken } = await login.json();
+
+    assert.equal((await call(ctx.env, `/api/notifications/${id}/reactions`, { method: "POST", body: { reaction: "👍" } })).status, 401);
+    assert.equal((await call(ctx.env, `/api/notifications/${id}/reactions`, { method: "POST", token: sessionToken, body: { reaction: "<script>" } })).status, 400);
+
+    const first = await call(ctx.env, `/api/notifications/${id}/reactions`, { method: "POST", token: sessionToken, body: { reaction: ":vm_mic:" } });
+    assert.equal(first.status, 200);
+    assert.deepEqual((await first.json()).reactions, [{ reaction: ":vm_mic:", count: 1, mine: true }]);
+    const page = await (await call(ctx.env, "/api/notifications", { token: sessionToken })).json();
+    assert.deepEqual(page.notifications[0].reactions, [{ reaction: ":vm_mic:", count: 1, mine: true }]);
+    const publicPage = await (await call(ctx.env, "/api/notifications")).json();
+    assert.deepEqual(publicPage.notifications[0].reactions, [{ reaction: ":vm_mic:", count: 1, mine: false }]);
+
+    for (const reaction of ["❤️", "🎉"]) {
+      assert.equal((await call(ctx.env, `/api/notifications/${id}/reactions`, { method: "POST", token: sessionToken, body: { reaction } })).status, 200);
+    }
+    assert.equal((await call(ctx.env, `/api/notifications/${id}/reactions`, { method: "POST", token: sessionToken, body: { reaction: ":vm_heart:" } })).status, 409);
+    const removed = await call(ctx.env, `/api/notifications/${id}/reactions`, { method: "POST", token: sessionToken, body: { reaction: ":vm_mic:" } });
+    assert.equal((await removed.json()).reactions.some((item) => item.reaction === ":vm_mic:"), false);
+  } finally { ctx.restore(); }
+});
+
 test("only archived notifications can be permanently deleted", async () => {
   const ctx = await setup();
   try {

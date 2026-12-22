@@ -2,6 +2,7 @@ const API_BASE = "https://donatex.gg/api";
 const CACHE_TTL = 60;
 const TIMEOUT_MS = 5000;
 const NOTIFICATION_PAGE_MAX = 50;
+const POST_REACTIONS = new Set(["👍", "❤️", "🎉", ":vm_mic:", ":vm_heart:"]);
 const METRIC_PLATFORMS = new Set(["windows", "linux", "other"]);
 const FEATURE_NAMES = new Set([
   "mixer", "microphone", "noise_filter", "voice_effects", "soundpad",
@@ -19,8 +20,8 @@ function json(data, status = 200, extra = {}) {
       "content-type": "application/json; charset=utf-8",
       "cache-control": `public, max-age=${CACHE_TTL}`,
       "access-control-allow-origin": "*",
-      "access-control-allow-methods": "GET, OPTIONS",
-      "access-control-allow-headers": "content-type",
+      "access-control-allow-methods": "GET, POST, OPTIONS",
+      "access-control-allow-headers": "authorization, content-type",
       ...extra,
     },
   });
@@ -177,7 +178,12 @@ async function notificationApi(request, env, url) {
       : await stmt.bind(limit + 1).all();
     const rows = result.results || [];
     const hasMore = rows.length > limit;
-    const notifications = await Promise.all(rows.slice(0, limit).map(async (row) => ({
+    const pageRows = rows.slice(0, limit);
+    const pageIds = pageRows.map((row) => Number(row.id));
+    const authHeader = request.headers.get("authorization") || "";
+    const viewer = /^Bearer\s+/i.test(authHeader) ? await sessionUser(request, env) : null;
+    const reactions = await notificationReactionSummary(env, pageIds, viewer?.github_id);
+    const notifications = await Promise.all(pageRows.map(async (row) => ({
       id: row.id,
       title: row.title,
       summary: row.summary,
@@ -186,9 +192,48 @@ async function notificationApi(request, env, url) {
       href: row.href,
       pinned: Boolean(row.pinned),
       media: await mediaForIds(env, safeMediaJson(row.media)),
+      reactions: reactions.get(Number(row.id)) || [],
       createdAt: new Date(Number(row.created_at) * 1000).toISOString(),
     })));
     return privateJson({ notifications, hasMore });
+  }
+
+  const reactionPath = url.pathname.match(/^\/api\/notifications\/(\d+)\/reactions$/);
+  if (reactionPath && request.method === "POST") {
+    const user = await sessionUser(request, env);
+    if (!user) return privateJson({ error: "unauthorized" }, 401);
+    const notificationId = Number(reactionPath[1]);
+    if (!Number.isSafeInteger(notificationId) || notificationId < 1) {
+      return privateJson({ error: "invalid_id" }, 400);
+    }
+    const notification = await env.DB.prepare(
+      "SELECT id FROM notifications WHERE id = ? AND published = 1 AND archived = 0",
+    ).bind(notificationId).first();
+    if (!notification) return privateJson({ error: "notification_not_found" }, 404);
+    const input = await readJson(request);
+    if (!input || typeof input.reaction !== "string" || !POST_REACTIONS.has(input.reaction)) {
+      return privateJson({ error: "invalid_reaction" }, 400);
+    }
+    const existing = await env.DB.prepare(
+      "SELECT 1 FROM notification_reactions WHERE notification_id = ? AND github_id = ? AND reaction = ?",
+    ).bind(notificationId, user.github_id, input.reaction).first();
+    if (existing) {
+      await env.DB.prepare(
+        "DELETE FROM notification_reactions WHERE notification_id = ? AND github_id = ? AND reaction = ?",
+      ).bind(notificationId, user.github_id, input.reaction).run();
+    } else {
+      const userReactions = await env.DB.prepare(
+        "SELECT COUNT(*) AS count FROM notification_reactions WHERE notification_id = ? AND github_id = ?",
+      ).bind(notificationId, user.github_id).first();
+      if (Number(userReactions?.count || 0) >= 3) {
+        return privateJson({ error: "reaction_limit" }, 409);
+      }
+      await env.DB.prepare(
+        "INSERT INTO notification_reactions (notification_id, github_id, reaction, created_at) VALUES (?, ?, ?, ?)",
+      ).bind(notificationId, user.github_id, input.reaction, Math.floor(Date.now() / 1000)).run();
+    }
+    const summaries = await notificationReactionSummary(env, [notificationId], user.github_id);
+    return privateJson({ reactions: summaries.get(notificationId) || [] });
   }
 
   if (!url.pathname.startsWith("/api/admin/")) return null;
@@ -230,9 +275,12 @@ async function notificationApi(request, env, url) {
     const result = await env.DB.prepare(
       "SELECT id, title, summary, body, kind, href, pinned, media, published, archived, created_at FROM notifications ORDER BY id DESC LIMIT 500",
     ).all();
-    const notifications = await Promise.all((result.results || []).map(async (row) => ({
+    const rows = result.results || [];
+    const reactions = await notificationReactionSummary(env, rows.map((row) => Number(row.id)), "");
+    const notifications = await Promise.all(rows.map(async (row) => ({
       ...row,
       media: await mediaForIds(env, safeMediaJson(row.media)),
+      reactions: reactions.get(Number(row.id)) || [],
     })));
     return privateJson({ notifications });
   }
@@ -754,6 +802,25 @@ function number(...values) {
   return null;
 }
 
+async function notificationReactionSummary(env, notificationIds, viewerId) {
+  if (!notificationIds.length) return new Map();
+  const placeholders = notificationIds.map(() => "?").join(",");
+  const rows = await env.DB.prepare(
+    `SELECT notification_id, reaction, COUNT(*) AS count,
+      MAX(CASE WHEN github_id = ? THEN 1 ELSE 0 END) AS mine
+      FROM notification_reactions WHERE notification_id IN (${placeholders})
+      GROUP BY notification_id, reaction ORDER BY reaction`,
+  ).bind(viewerId || "", ...notificationIds).all();
+  const result = new Map();
+  for (const row of rows.results || []) {
+    const id = Number(row.notification_id);
+    const entries = result.get(id) || [];
+    entries.push({ reaction: row.reaction, count: Number(row.count), mine: Boolean(row.mine) });
+    result.set(id, entries);
+  }
+  return result;
+}
+
 function text(...values) {
   const value = first(...values);
   return typeof value === "string" && value.trim() ? value.trim() : null;
@@ -828,7 +895,7 @@ export default {
       const result = await ticketApi(request, env, url);
       return result || privateJson({ error: "not_found" }, 404);
     }
-    if (url.pathname === "/api/notifications" || url.pathname.startsWith("/api/admin/")) {
+    if (url.pathname === "/api/notifications" || url.pathname.startsWith("/api/notifications/") || url.pathname.startsWith("/api/admin/")) {
       const result = await notificationApi(request, env, url);
       return result || privateJson({ error: "not_found" }, 404);
     }

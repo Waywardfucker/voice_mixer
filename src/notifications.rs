@@ -10,6 +10,13 @@ pub const NOTIFICATIONS_URL: &str =
 const PAGE_SIZE: usize = 25;
 const NORMAL_REFRESH_INTERVAL: Duration = Duration::from_secs(15 * 60);
 const FAILED_REQUEST_RETRY_INTERVAL: Duration = Duration::from_secs(30);
+const REACTION_OPTIONS: [(&str, &str); 5] = [
+    ("👍", "👍"),
+    ("❤️", "❤️"),
+    ("🎉", "🎉"),
+    (":vm_mic:", "🎤"),
+    (":vm_heart:", "💜"),
+];
 
 fn notification_retry_delay(failed: bool) -> Duration {
     if failed {
@@ -46,6 +53,16 @@ pub struct Notification {
     pub pinned: bool,
     #[serde(default)]
     pub media: Vec<MediaAsset>,
+    #[serde(default)]
+    pub reactions: Vec<ReactionCount>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+pub struct ReactionCount {
+    pub reaction: String,
+    pub count: u32,
+    #[serde(default)]
+    pub mine: bool,
 }
 
 #[derive(Deserialize)]
@@ -55,6 +72,12 @@ struct PageResponse {
     #[serde(default)]
     #[serde(rename = "hasMore")]
     has_more: bool,
+}
+
+#[derive(Deserialize)]
+struct ReactionResponse {
+    #[serde(default)]
+    reactions: Vec<ReactionCount>,
 }
 
 enum RequestKind {
@@ -67,15 +90,23 @@ struct PendingRequest {
     kind: RequestKind,
 }
 
+struct PendingReaction {
+    notification_id: i64,
+    rx: Receiver<Result<Vec<ReactionCount>, ()>>,
+}
+
 pub struct Center {
     items: Vec<Notification>,
     markdown_cache: egui_commonmark::CommonMarkCache,
     read_ids: HashSet<i64>,
     expanded_ids: HashSet<i64>,
     pending: Option<PendingRequest>,
+    pending_reactions: Vec<PendingReaction>,
+    pending_reaction_ids: HashSet<i64>,
     loading: bool,
     loading_older: bool,
     error: bool,
+    reaction_error: bool,
     has_more: bool,
     last_request: Option<Instant>,
 }
@@ -88,47 +119,51 @@ impl Center {
             read_ids: read_ids.iter().copied().collect(),
             expanded_ids: HashSet::new(),
             pending: None,
+            pending_reactions: Vec::new(),
+            pending_reaction_ids: HashSet::new(),
             loading: false,
             loading_older: false,
             error: false,
+            reaction_error: false,
             has_more: false,
             last_request: None,
         }
     }
 
     /// Проверяет обновления каждые 15 минут и повторяет неудачный запрос через 30 секунд.
-    pub fn start_if_needed(&mut self) {
+    pub fn start_if_needed(&mut self, token: Option<&str>) {
         let interval = notification_retry_delay(self.error);
         let due = self
             .last_request
             .is_none_or(|last| last.elapsed() >= interval);
         if due && !self.loading {
-            self.refresh();
+            self.refresh(token);
         }
     }
 
-    pub fn refresh(&mut self) {
+    pub fn refresh(&mut self, token: Option<&str>) {
         if self.loading {
             return;
         }
-        self.request(None, RequestKind::Refresh);
+        self.request(None, RequestKind::Refresh, token);
     }
 
-    fn load_older(&mut self) {
+    fn load_older(&mut self, token: Option<&str>) {
         if self.loading || !self.has_more {
             return;
         }
         if let Some(id) = self.items.iter().map(|item| item.id).min() {
-            self.request(Some(id), RequestKind::Older);
+            self.request(Some(id), RequestKind::Older, token);
         }
     }
 
-    fn request(&mut self, before: Option<i64>, kind: RequestKind) {
+    fn request(&mut self, before: Option<i64>, kind: RequestKind, token: Option<&str>) {
         let url = match before {
             Some(id) => format!("{NOTIFICATIONS_URL}?limit={PAGE_SIZE}&before={id}"),
             None => format!("{NOTIFICATIONS_URL}?limit={PAGE_SIZE}"),
         };
         let (tx, rx) = mpsc::channel();
+        let token = token.map(str::to_owned);
         self.loading = true;
         self.loading_older = before.is_some();
         self.error = false;
@@ -136,7 +171,7 @@ impl Center {
         let spawned = thread::Builder::new()
             .name("notifications".into())
             .spawn(move || {
-                let _ = tx.send(fetch_page(&url));
+                let _ = tx.send(fetch_page(&url, token.as_deref()));
             });
         if spawned.is_ok() {
             self.pending = Some(PendingRequest { rx, kind });
@@ -148,40 +183,89 @@ impl Center {
     }
 
     pub fn poll(&mut self, ctx: &egui::Context) -> bool {
-        let Some(pending) = self.pending.take() else {
-            return false;
-        };
-        match pending.rx.try_recv() {
-            Ok(Ok(page)) => {
-                match pending.kind {
-                    RequestKind::Refresh => self.items = page.notifications,
-                    RequestKind::Older => {
-                        let known: HashSet<i64> = self.items.iter().map(|item| item.id).collect();
-                        self.items.extend(
-                            page.notifications
-                                .into_iter()
-                                .filter(|item| !known.contains(&item.id)),
-                        );
+        let mut feed_failed = false;
+        if let Some(pending) = self.pending.take() {
+            match pending.rx.try_recv() {
+                Ok(Ok(page)) => {
+                    match pending.kind {
+                        RequestKind::Refresh => self.items = page.notifications,
+                        RequestKind::Older => {
+                            let known: HashSet<i64> =
+                                self.items.iter().map(|item| item.id).collect();
+                            self.items.extend(
+                                page.notifications
+                                    .into_iter()
+                                    .filter(|item| !known.contains(&item.id)),
+                            );
+                        }
                     }
+                    self.has_more = page.has_more;
+                    self.loading = false;
+                    self.loading_older = false;
+                    self.error = false;
+                    ctx.request_repaint();
                 }
-                self.has_more = page.has_more;
-                self.loading = false;
-                self.loading_older = false;
-                self.error = false;
-                ctx.request_repaint();
-                false
+                Ok(Err(())) | Err(TryRecvError::Disconnected) => {
+                    self.loading = false;
+                    self.loading_older = false;
+                    self.error = true;
+                    ctx.request_repaint_after(Duration::from_secs(900));
+                    feed_failed = true;
+                }
+                Err(TryRecvError::Empty) => self.pending = Some(pending),
             }
-            Ok(Err(())) | Err(TryRecvError::Disconnected) => {
-                self.loading = false;
-                self.loading_older = false;
-                self.error = true;
-                ctx.request_repaint_after(Duration::from_secs(900));
-                true
+        }
+
+        for pending in std::mem::take(&mut self.pending_reactions) {
+            match pending.rx.try_recv() {
+                Ok(Ok(reactions)) => {
+                    if let Some(item) = self
+                        .items
+                        .iter_mut()
+                        .find(|item| item.id == pending.notification_id)
+                    {
+                        item.reactions = reactions;
+                    }
+                    self.pending_reaction_ids.remove(&pending.notification_id);
+                    self.reaction_error = false;
+                    ctx.request_repaint();
+                }
+                Ok(Err(())) | Err(TryRecvError::Disconnected) => {
+                    self.pending_reaction_ids.remove(&pending.notification_id);
+                    self.reaction_error = true;
+                    ctx.request_repaint();
+                }
+                Err(TryRecvError::Empty) => self.pending_reactions.push(pending),
             }
-            Err(TryRecvError::Empty) => {
-                self.pending = Some(pending);
-                false
-            }
+        }
+        feed_failed
+    }
+
+    fn toggle_reaction(&mut self, token: Option<&str>, notification_id: i64, reaction: &str) {
+        let Some(token) = token.filter(|token| !token.is_empty()) else {
+            return;
+        };
+        if !self.pending_reaction_ids.insert(notification_id) {
+            return;
+        }
+        let token = token.to_owned();
+        let reaction = reaction.to_owned();
+        let url = format!("{NOTIFICATIONS_URL}/{notification_id}/reactions");
+        let (tx, rx) = mpsc::channel();
+        let spawned = thread::Builder::new()
+            .name("notification-reaction".into())
+            .spawn(move || {
+                let _ = tx.send(post_reaction(&url, &token, &reaction));
+            });
+        if spawned.is_ok() {
+            self.pending_reactions.push(PendingReaction {
+                notification_id,
+                rx,
+            });
+            self.reaction_error = false;
+        } else {
+            self.pending_reaction_ids.remove(&notification_id);
+            self.reaction_error = true;
         }
     }
 
@@ -209,7 +293,7 @@ impl Center {
     }
 
     /// Renders the project-post archive. Expanding a post marks it as read.
-    pub fn ui(&mut self, ui: &mut egui::Ui) -> bool {
+    pub fn ui(&mut self, ui: &mut egui::Ui, token: Option<&str>) -> bool {
         let mut changed_read_state = false;
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
@@ -222,7 +306,7 @@ impl Center {
             });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.button("⟳  Обновить").clicked() {
-                    self.refresh();
+                    self.refresh(token);
                 }
                 if self.unread_count() > 0 && ui.button("Прочитать всё").clicked() {
                     changed_read_state |= self.mark_all_read();
@@ -250,10 +334,16 @@ impl Center {
             );
         }
 
+        let mut reaction_actions = Vec::new();
         for (index, item) in self.items.iter().enumerate() {
             let is_read = self.read_ids.contains(&item.id);
             let expanded = self.expanded_ids.contains(&item.id);
-            let title = without_emoji_variation_selectors(&item.title);
+            let title =
+                replace_brand_emoji_fallbacks(&without_emoji_variation_selectors(&item.title));
+            let post_reactions = item.reactions.clone();
+            let my_reaction_count = post_reactions.iter().filter(|entry| entry.mine).count();
+            let post_id = item.id;
+            let reaction_pending = self.pending_reaction_ids.contains(&item.id);
             let accent = match item.kind.as_str() {
                 "important" => Color32::from_rgb(246, 182, 76),
                 "release" => Color32::from_rgb(80, 218, 175),
@@ -342,8 +432,8 @@ impl Center {
                                 ui.add_space(8.0);
                                 if !item.summary.trim().is_empty() {
                                     ui.label(
-                                        RichText::new(without_emoji_variation_selectors(
-                                            &item.summary,
+                                        RichText::new(replace_brand_emoji_fallbacks(
+                                            &without_emoji_variation_selectors(&item.summary),
                                         ))
                                         .strong()
                                         .color(palette_dim()),
@@ -355,6 +445,7 @@ impl Center {
                                 // served by this project's media endpoint.
                                 let mut body = without_emoji_variation_selectors(&item.body)
                                     .replace("![", "\\![");
+                                body = expand_brand_emoji_images(&body);
                                 for media in &item.media {
                                     if media
                                         .url
@@ -385,7 +476,52 @@ impl Center {
                             } else if !item.summary.trim().is_empty() {
                                 ui.add_space(4.0);
                                 ui.label(
-                                    RichText::new(without_emoji_variation_selectors(&item.summary))
+                                    RichText::new(replace_brand_emoji_fallbacks(
+                                        &without_emoji_variation_selectors(&item.summary),
+                                    ))
+                                    .color(palette_dim()),
+                                );
+                            }
+                            ui.add_space(8.0);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(RichText::new("Реакции").small().color(palette_dim()));
+                                for (reaction, symbol) in REACTION_OPTIONS {
+                                    let current = post_reactions
+                                        .iter()
+                                        .find(|entry| entry.reaction == reaction);
+                                    let count = current.map_or(0, |entry| entry.count);
+                                    let mine = current.is_some_and(|entry| entry.mine);
+                                    let fill = if mine {
+                                        Color32::from_rgb(66, 55, 96)
+                                    } else {
+                                        Color32::from_rgb(29, 35, 47)
+                                    };
+                                    let stroke = if mine {
+                                        Stroke::new(1.0_f32, Color32::from_rgb(157, 128, 255))
+                                    } else {
+                                        Stroke::new(1.0_f32, Color32::from_rgb(54, 63, 78))
+                                    };
+                                    let button = egui::Button::new(format!("{symbol} {count}"))
+                                        .fill(fill)
+                                        .stroke(stroke)
+                                        .rounding(9.0);
+                                    if ui
+                                        .add_enabled(
+                                            token.is_some()
+                                                && !reaction_pending
+                                                && (mine || my_reaction_count < 3),
+                                            button,
+                                        )
+                                        .clicked()
+                                    {
+                                        reaction_actions.push((post_id, reaction.to_owned()));
+                                    }
+                                }
+                            });
+                            if token.is_some() && my_reaction_count >= 3 {
+                                ui.label(
+                                    RichText::new("Вы выбрали максимум три реакции. Нажмите на выбранную, чтобы убрать её.")
+                                        .small()
                                         .color(palette_dim()),
                                 );
                             }
@@ -402,6 +538,17 @@ impl Center {
             }
         }
 
+        for (notification_id, reaction) in reaction_actions {
+            self.toggle_reaction(token, notification_id, &reaction);
+        }
+        if self.reaction_error {
+            ui.label(
+                RichText::new("Не удалось сохранить реакцию. Попробуйте ещё раз.")
+                    .small()
+                    .color(Color32::from_rgb(246, 157, 164)),
+            );
+        }
+
         if self.loading_older {
             ui.horizontal(|ui| {
                 ui.spinner();
@@ -409,7 +556,7 @@ impl Center {
             });
         } else if self.has_more && ui.button("Показать более ранние записи").clicked()
         {
-            self.load_older();
+            self.load_older(token);
         }
         changed_read_state
     }
@@ -448,6 +595,32 @@ fn markdown_alt(value: &str) -> String {
         .replace('\n', " ")
 }
 
+fn replace_brand_emoji_fallbacks(text: &str) -> String {
+    [
+        (":vm_wave:", "👋"),
+        (":vm_mic:", "🎤"),
+        (":vm_mix:", "🎚️"),
+        (":vm_hype:", "🔊"),
+        (":vm_heart:", "💜"),
+    ]
+    .into_iter()
+    .fold(text.to_owned(), |text, (code, fallback)| {
+        text.replace(code, fallback)
+    })
+}
+
+fn expand_brand_emoji_images(text: &str) -> String {
+    ["wave", "mic", "mix", "hype", "heart"]
+        .into_iter()
+        .fold(text.to_owned(), |text, name| {
+            let code = format!(":vm_{name}:");
+            let image = format!(
+                "![vm_{name}](https://waywardfucker.github.io/voice_mixer/assets/emojis/vm_{name}.png)"
+            );
+            text.replace(&code, &image)
+        })
+}
+
 fn without_emoji_variation_selectors(text: &str) -> String {
     text.chars()
         .filter(|character| !matches!(*character, '\u{fe0e}' | '\u{fe0f}'))
@@ -456,15 +629,32 @@ fn without_emoji_variation_selectors(text: &str) -> String {
         .replace("🙂", ":)")
 }
 
-fn fetch_page(url: &str) -> Result<PageResponse, ()> {
-    let response = ureq::get(url)
+fn fetch_page(url: &str, token: Option<&str>) -> Result<PageResponse, ()> {
+    let mut request = ureq::get(url)
         .set("User-Agent", "Voice-Mixer")
         .set("Accept", "application/json")
-        .timeout(Duration::from_secs(8))
-        .call()
-        .map_err(|_| ())?;
+        .timeout(Duration::from_secs(8));
+    if let Some(token) = token {
+        request = request.set("Authorization", &format!("Bearer {token}"));
+    }
+    let response = request.call().map_err(|_| ())?;
     let text = response.into_string().map_err(|_| ())?;
     serde_json::from_str(&text).map_err(|_| ())
+}
+
+fn post_reaction(url: &str, token: &str, reaction: &str) -> Result<Vec<ReactionCount>, ()> {
+    let body = serde_json::json!({ "reaction": reaction }).to_string();
+    let response = ureq::post(url)
+        .set("User-Agent", "Voice-Mixer")
+        .set("Content-Type", "application/json")
+        .set("Authorization", &format!("Bearer {token}"))
+        .timeout(Duration::from_secs(8))
+        .send_string(&body)
+        .map_err(|_| ())?;
+    let body = response.into_string().map_err(|_| ())?;
+    serde_json::from_str::<ReactionResponse>(&body)
+        .map(|response| response.reactions)
+        .map_err(|_| ())
 }
 
 fn empty_state_sparkle_vertices(
@@ -551,7 +741,7 @@ mod tests {
             request
         });
 
-        let page = fetch_page(&format!("http://{address}/api/notifications")).unwrap();
+        let page = fetch_page(&format!("http://{address}/api/notifications"), None).unwrap();
         assert!(page.notifications.is_empty());
         assert!(!page.has_more);
         let request = server.join().unwrap();
@@ -582,6 +772,21 @@ mod tests {
             without_emoji_variation_selectors("🎙️ кофе 🙂 ☕"),
             "[микрофон] кофе :) ☕"
         );
+    }
+
+    #[test]
+    fn brand_emoji_shortcodes_have_reader_images_and_fallbacks() {
+        assert_eq!(
+            replace_brand_emoji_fallbacks("Привет :vm_wave: :vm_mix: :vm_heart:"),
+            "Привет 👋 🎚️ 💜"
+        );
+        let body = expand_brand_emoji_images("Звук :vm_mic: и :vm_hype:");
+        assert!(body.contains(
+            "![vm_mic](https://waywardfucker.github.io/voice_mixer/assets/emojis/vm_mic.png)"
+        ));
+        assert!(body.contains(
+            "![vm_hype](https://waywardfucker.github.io/voice_mixer/assets/emojis/vm_hype.png)"
+        ));
     }
 
     #[test]

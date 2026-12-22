@@ -130,7 +130,9 @@ async function authApi(request, env) {
   if (request.method === "GET") {
     const user = await sessionUser(request, env);
     if (!user) return privateJson({ error: "unauthorized" }, 401);
-    return privateJson({ user: { id: user.github_id, login: user.login } });
+    const sessionToken = await createSession(user, env);
+    if (!sessionToken) return privateJson({ error: "auth_not_configured" }, 503);
+    return privateJson({ sessionToken, user: { id: user.github_id, login: user.login } });
   }
   return privateJson({ error: "method_not_allowed" }, 405);
 }

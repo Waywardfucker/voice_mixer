@@ -67,6 +67,14 @@ test("GitHub session, daily launch counts, and function aggregates are account s
     const login = await call(ctx.env, "/api/auth/session", { method: "POST", body: { accessToken: "gh_test_token_1234567890" } });
     assert.equal(login.status, 200);
     const session = await login.json();
+    const refreshedResponse = await call(ctx.env, "/api/auth/session", { token: session.sessionToken });
+    assert.equal(refreshedResponse.status, 200);
+    const refreshed = await refreshedResponse.json();
+    assert.equal(typeof refreshed.sessionToken, "string");
+    assert.equal(refreshed.user.login, "test-user");
+    const originalExpiry = JSON.parse(Buffer.from(session.sessionToken.split(".")[1], "base64url").toString()).exp;
+    const refreshedExpiry = JSON.parse(Buffer.from(refreshed.sessionToken.split(".")[1], "base64url").toString()).exp;
+    assert.ok(refreshedExpiry >= originalExpiry);
 
     const payload = { version: "0.9.1", platform: "windows", features: [{ name: "soundpad", count: 2 }], errors: [] };
     assert.equal((await call(ctx.env, "/api/metrics", { method: "POST", body: payload })).status, 401);

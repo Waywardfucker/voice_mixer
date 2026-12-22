@@ -1,6 +1,6 @@
 [package]
 name = "voice-mixer"
-version = "0.9.3"
+version = "0.9.4"
 edition = "2021"
 
 [dependencies]
@@ -15,6 +15,7 @@ tray-icon = "0.19"
 global-hotkey = "0.6"
 rfd = "0.15"
 serde_json = "1"
+base64 = "0.22.1"
 chrono = { version = "0.4", features = ["clock"] }
 sha2 = "0.10"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }

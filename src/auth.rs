@@ -1,3 +1,4 @@
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use serde::Deserialize;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -70,8 +71,70 @@ struct SessionUser {
 #[derive(Deserialize)]
 struct SessionResponse {
     #[serde(rename = "sessionToken")]
-    session_token: String,
+    session_token: Option<String>,
     user: SessionUser,
+}
+
+#[derive(Deserialize)]
+struct CachedSessionClaims {
+    sub: String,
+    login: String,
+    exp: u64,
+}
+
+/// Reads only the display identity and expiry from a previously issued JWT.
+/// The server still validates its signature for every account-bound request.
+fn cached_session_user(token: &str) -> Option<SessionUser> {
+    if token.len() > 4096 {
+        return None;
+    }
+    let mut parts = token.split('.');
+    let _header = parts.next()?;
+    let payload = parts.next()?;
+    let _signature = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    let payload = URL_SAFE_NO_PAD.decode(payload).ok()?;
+    let claims: CachedSessionClaims = serde_json::from_slice(&payload).ok()?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_secs();
+    if claims.sub.is_empty() || claims.login.is_empty() || claims.exp <= now {
+        return None;
+    }
+    Some(SessionUser {
+        id: claims.sub,
+        login: claims.login,
+    })
+}
+
+fn retry_with_backoff<T, E>(
+    mut request: impl FnMut() -> Result<T, E>,
+    mut retryable: impl FnMut(&E) -> bool,
+    mut pause: impl FnMut(Duration),
+) -> Result<T, E> {
+    for attempt in 0..3 {
+        match request() {
+            Err(error) if attempt < 2 && retryable(&error) => {
+                pause(Duration::from_millis(500 * (1 << attempt)));
+            }
+            result => return result,
+        }
+    }
+    unreachable!("the retry loop always returns its final result")
+}
+
+fn retry_network<T>(request: impl FnMut() -> Result<T, ureq::Error>) -> Result<T, ureq::Error> {
+    retry_with_backoff(
+        request,
+        |error| {
+            matches!(error, ureq::Error::Transport(_))
+                || matches!(error, ureq::Error::Status(status, _) if *status >= 500)
+        },
+        thread::sleep,
+    )
 }
 
 fn session_http_error(status: u16, body: &str) -> String {
@@ -108,8 +171,19 @@ impl AuthManager {
         let manager = Self::default();
         match read_saved_token() {
             Some(token) => {
-                manager.set_state(State::Checking);
-                manager.inner.lock().unwrap().token = Some(token.clone());
+                {
+                    let mut inner = manager.inner.lock().unwrap();
+                    inner.token = Some(token.clone());
+                    if let Some(user) = cached_session_user(&token) {
+                        inner.last_verified = Some(Instant::now() - Duration::from_secs(270));
+                        inner.state = Some(State::SignedIn {
+                            id: user.id,
+                            login: user.login,
+                        });
+                    } else {
+                        inner.state = Some(State::Checking);
+                    }
+                }
                 let worker = manager.clone();
                 thread::Builder::new()
                     .name("account-session-check".into())
@@ -190,8 +264,12 @@ impl AuthManager {
 
     fn verify_saved_session(&self, token: String) {
         match verify_session(&token) {
-            Ok(user) => {
+            Ok((refreshed_token, user)) => {
                 let mut inner = self.inner.lock().unwrap();
+                if let Some(refreshed_token) = refreshed_token {
+                    let _ = store_token(&refreshed_token);
+                    inner.token = Some(refreshed_token);
+                }
                 inner.last_verified = Some(Instant::now());
                 inner.state = Some(State::SignedIn {
                     id: user.id,
@@ -205,9 +283,19 @@ impl AuthManager {
                     inner.token = None;
                     inner.state = Some(State::SignedOut);
                 } else {
-                    self.set_state(State::Error(
-                        "Не удалось проверить вход. Проверьте интернет и повторите попытку.".into(),
-                    ));
+                    if let Some(user) = cached_session_user(&token) {
+                        let mut inner = self.inner.lock().unwrap();
+                        inner.last_verified = Some(Instant::now() - Duration::from_secs(270));
+                        inner.state = Some(State::SignedIn {
+                            id: user.id,
+                            login: user.login,
+                        });
+                    } else {
+                        self.set_state(State::Error(
+                            "Не удалось проверить вход. Проверьте интернет и повторите попытку."
+                                .into(),
+                        ));
+                    }
                 }
             }
         }
@@ -215,8 +303,12 @@ impl AuthManager {
 
     fn refresh_session(&self, token: String) {
         match verify_session(&token) {
-            Ok(user) => {
+            Ok((refreshed_token, user)) => {
                 let mut inner = self.inner.lock().unwrap();
+                if let Some(refreshed_token) = refreshed_token {
+                    let _ = store_token(&refreshed_token);
+                    inner.token = Some(refreshed_token);
+                }
                 inner.last_verified = Some(Instant::now());
                 inner.validation_pending = false;
                 inner.state = Some(State::SignedIn {
@@ -284,6 +376,7 @@ impl AuthManager {
                 Err(PollError::SlowDown(next)) => {
                     interval = next.unwrap_or(interval + 5).max(interval)
                 }
+                Err(PollError::Temporary) => {}
                 Err(PollError::Denied) => {
                     self.set_state(State::Error("Вход отменён в GitHub".into()));
                     return;
@@ -307,6 +400,7 @@ impl AuthManager {
 #[derive(Debug)]
 enum PollError {
     SlowDown(Option<u64>),
+    Temporary,
     Denied,
     Expired,
     Failed(String),
@@ -317,12 +411,14 @@ fn default_interval() -> u64 {
 }
 
 fn request_device_code() -> Result<DeviceCode, String> {
-    let response = ureq::post(DEVICE_CODE_URL)
-        .set("Accept", "application/json")
-        .set("User-Agent", "Voice-Mixer")
-        .timeout(Duration::from_secs(10))
-        .send_form(&[("client_id", GITHUB_CLIENT_ID), ("scope", "read:user")])
-        .map_err(|_| "Не удалось запросить код GitHub. Проверьте подключение.".to_owned())?;
+    let response = retry_network(|| {
+        ureq::post(DEVICE_CODE_URL)
+            .set("Accept", "application/json")
+            .set("User-Agent", "Voice-Mixer")
+            .timeout(Duration::from_secs(10))
+            .send_form(&[("client_id", GITHUB_CLIENT_ID), ("scope", "read:user")])
+    })
+    .map_err(|_| "Не удалось запросить код GitHub. Проверьте подключение.".to_owned())?;
     let body = response
         .into_string()
         .map_err(|_| "GitHub вернул некорректный ответ".to_owned())?;
@@ -330,16 +426,22 @@ fn request_device_code() -> Result<DeviceCode, String> {
 }
 
 fn poll_access_token(device_code: &str) -> Result<Option<String>, PollError> {
-    let response = ureq::post(ACCESS_TOKEN_URL)
-        .set("Accept", "application/json")
-        .set("User-Agent", "Voice-Mixer")
-        .timeout(Duration::from_secs(10))
-        .send_form(&[
-            ("client_id", GITHUB_CLIENT_ID),
-            ("device_code", device_code),
-            ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
-        ])
-        .map_err(|_| PollError::Failed("Не удалось проверить вход в GitHub".into()))?;
+    let response = retry_network(|| {
+        ureq::post(ACCESS_TOKEN_URL)
+            .set("Accept", "application/json")
+            .set("User-Agent", "Voice-Mixer")
+            .timeout(Duration::from_secs(10))
+            .send_form(&[
+                ("client_id", GITHUB_CLIENT_ID),
+                ("device_code", device_code),
+                ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
+            ])
+    })
+    .map_err(|error| match error {
+        ureq::Error::Transport(_) => PollError::Temporary,
+        ureq::Error::Status(status, _) if status >= 500 => PollError::Temporary,
+        _ => PollError::Failed("Не удалось проверить вход в GitHub".into()),
+    })?;
     let body = response
         .into_string()
         .map_err(|_| PollError::Failed("GitHub вернул некорректный ответ".into()))?;
@@ -360,12 +462,13 @@ fn poll_access_token(device_code: &str) -> Result<Option<String>, PollError> {
 fn create_session(access_token: &str) -> Result<(String, SessionUser), String> {
     let payload = serde_json::json!({ "accessToken": access_token }).to_string();
     let response =
-        match ureq::post(SESSION_URL)
-            .set("content-type", "application/json")
-            .set("User-Agent", "Voice-Mixer")
-            .timeout(Duration::from_secs(12))
-            .send_string(&payload)
-        {
+        match retry_network(|| {
+            ureq::post(SESSION_URL)
+                .set("content-type", "application/json")
+                .set("User-Agent", "Voice-Mixer")
+                .timeout(Duration::from_secs(12))
+                .send_string(&payload)
+        }) {
             Ok(response) => response,
             Err(ureq::Error::Status(status, response)) => {
                 let body = response.into_string().unwrap_or_default();
@@ -381,34 +484,35 @@ fn create_session(access_token: &str) -> Result<(String, SessionUser), String> {
         .map_err(|_| "Сервер входа вернул некорректный ответ".to_owned())?;
     let session: SessionResponse = serde_json::from_str(&body)
         .map_err(|_| "Сервер входа вернул некорректный ответ".to_owned())?;
-    if session.session_token.len() < 32
+    if session
+        .session_token
+        .as_ref()
+        .is_none_or(|token| token.len() < 32)
         || session.user.id.is_empty()
         || session.user.login.is_empty()
     {
         return Err("Не удалось подтвердить учётную запись".into());
     }
-    Ok((session.session_token, session.user))
+    Ok((session.session_token.expect("checked above"), session.user))
 }
 
-fn verify_session(token: &str) -> Result<SessionUser, String> {
-    let response = ureq::get(SESSION_URL)
-        .set("Authorization", &format!("Bearer {token}"))
-        .set("User-Agent", "Voice-Mixer")
-        .timeout(Duration::from_secs(10))
-        .call()
-        .map_err(|error| match error {
-            ureq::Error::Status(401 | 403, _) => "unauthorized".to_owned(),
-            _ => "network".to_owned(),
-        })?;
-    #[derive(Deserialize)]
-    struct VerifyResponse {
-        user: SessionUser,
-    }
+fn verify_session(token: &str) -> Result<(Option<String>, SessionUser), String> {
+    let response = retry_network(|| {
+        ureq::get(SESSION_URL)
+            .set("Authorization", &format!("Bearer {token}"))
+            .set("User-Agent", "Voice-Mixer")
+            .timeout(Duration::from_secs(10))
+            .call()
+    })
+    .map_err(|error| match error {
+        ureq::Error::Status(401 | 403, _) => "unauthorized".to_owned(),
+        _ => "network".to_owned(),
+    })?;
     let body = response
         .into_string()
         .map_err(|_| "invalid_response".to_owned())?;
-    serde_json::from_str::<VerifyResponse>(&body)
-        .map(|response| response.user)
+    serde_json::from_str::<SessionResponse>(&body)
+        .map(|response| (response.session_token, response.user))
         .map_err(|_| "invalid_response".into())
 }
 
@@ -465,6 +569,69 @@ fn remove_saved_token() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn unsigned_session_token(exp: u64) -> String {
+        let payload = serde_json::json!({ "sub": "123", "login": "cached-user", "exp": exp });
+        format!(
+            "e30.{}.signature",
+            URL_SAFE_NO_PAD.encode(payload.to_string())
+        )
+    }
+
+    #[test]
+    fn saved_session_can_be_read_for_offline_startup_only_until_expiry() {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let cached = cached_session_user(&unsigned_session_token(now + 60)).unwrap();
+        assert_eq!(cached.id, "123");
+        assert_eq!(cached.login, "cached-user");
+        assert!(cached_session_user(&unsigned_session_token(now - 1)).is_none());
+        assert!(cached_session_user("not-a-session-token").is_none());
+    }
+
+    #[test]
+    fn network_retry_retries_temporary_failures_but_returns_permanent_errors() {
+        #[derive(Debug, PartialEq, Eq)]
+        enum Failure {
+            Temporary,
+            Permanent,
+        }
+
+        let mut attempts = 0;
+        let mut delays = Vec::new();
+        let result = retry_with_backoff(
+            || {
+                attempts += 1;
+                if attempts < 3 {
+                    Err(Failure::Temporary)
+                } else {
+                    Ok("done")
+                }
+            },
+            |error| *error == Failure::Temporary,
+            |delay| delays.push(delay),
+        );
+        assert_eq!(result, Ok("done"));
+        assert_eq!(attempts, 3);
+        assert_eq!(
+            delays,
+            vec![Duration::from_millis(500), Duration::from_millis(1000)]
+        );
+
+        let mut permanent_attempts = 0;
+        let result: Result<(), _> = retry_with_backoff(
+            || {
+                permanent_attempts += 1;
+                Err(Failure::Permanent)
+            },
+            |error| *error == Failure::Temporary,
+            |_| panic!("permanent failures must not be retried"),
+        );
+        assert_eq!(result, Err(Failure::Permanent));
+        assert_eq!(permanent_attempts, 1);
+    }
 
     #[test]
     fn session_http_errors_distinguish_authentication_and_service_failures() {

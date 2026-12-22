@@ -136,6 +136,57 @@ test("notification publishing requires the admin token and public pages stay bou
   } finally { ctx.restore(); }
 });
 
+test("published notifications can be reordered and new posts appear first", async () => {
+  const ctx = await setup();
+  try {
+    const ids = [];
+    for (const title of ["Первый", "Второй", "Третий"]) {
+      const response = await call(ctx.env, "/api/admin/notifications", {
+        method: "POST", admin: true,
+        body: { title, summary: "", body: "Текст", kind: "note", href: null, pinned: false, published: true },
+      });
+      ids.push((await response.json()).id);
+    }
+    let page = await (await call(ctx.env, "/api/notifications")).json();
+    assert.deepEqual(page.notifications.map((item) => item.id), [...ids].reverse());
+
+    assert.equal((await call(ctx.env, "/api/admin/notifications/reorder", {
+      method: "POST", admin: true, body: { ids: [ids[0], ids[2], ids[1]] },
+    })).status, 200);
+    page = await (await call(ctx.env, "/api/notifications")).json();
+    assert.deepEqual(page.notifications.map((item) => item.id), [ids[0], ids[2], ids[1]]);
+    assert.equal((await call(ctx.env, "/api/admin/notifications/reorder", {
+      method: "POST", admin: true, body: { ids: [ids[0], ids[0], ids[1]] },
+    })).status, 400);
+
+    const created = await call(ctx.env, "/api/admin/notifications", {
+      method: "POST", admin: true,
+      body: { title: "Новый", summary: "", body: "Текст", kind: "note", href: null, pinned: false, published: true },
+    });
+    const newId = (await created.json()).id;
+    page = await (await call(ctx.env, "/api/notifications")).json();
+    assert.equal(page.notifications[0].id, newId);
+  } finally { ctx.restore(); }
+});
+
+test("archived notifications can be restored to the feed", async () => {
+  const ctx = await setup();
+  try {
+    const created = await call(ctx.env, "/api/admin/notifications", {
+      method: "POST", admin: true,
+      body: { title: "Запись", summary: "", body: "Текст", kind: "note", href: null, pinned: false, published: true },
+    });
+    const { id } = await created.json();
+    assert.equal((await call(ctx.env, `/api/admin/notifications/${id}`, { method: "DELETE", admin: true })).status, 200);
+    assert.equal((await (await call(ctx.env, "/api/notifications")).json()).notifications.length, 0);
+    const restored = await call(ctx.env, `/api/admin/notifications/${id}`, {
+      method: "PATCH", admin: true, body: { archived: false },
+    });
+    assert.equal(restored.status, 200);
+    assert.equal((await (await call(ctx.env, "/api/notifications")).json()).notifications[0].id, id);
+  } finally { ctx.restore(); }
+});
+
 test("notifications can be edited and contain Markdown source without HTML execution", async () => {
   const ctx = await setup();
   try {
@@ -267,7 +318,7 @@ test("users can attach validated files to tickets and only owners or admins can 
     }), ctx.env, { waitUntil() {} });
     assert.equal(download.status, 200);
     assert.equal(download.headers.get("content-type"), "image/png");
-    assert.equal(new Uint8Array(await download.arrayBuffer()).length, 8);
+    assert.deepEqual([...new Uint8Array(await download.arrayBuffer())], [137, 80, 78, 71, 13, 10, 26, 10]);
     const removed = await call(ctx.env, `/api/admin/tickets/${id}`, { method: "DELETE", admin: true });
     assert.equal(removed.status, 200);
     assert.equal((await call(ctx.env, `/api/tickets/${id}`, { token: sessionToken })).status, 404);
@@ -296,6 +347,8 @@ test("admin can upload post images and public media only resolves while attached
     const image = await worker.fetch(new Request(`https://worker.test${page.notifications[0].media[0].url}`), ctx.env, { waitUntil() {} });
     assert.equal(image.status, 200);
     assert.equal(image.headers.get("content-type"), "image/png");
+    assert.equal(image.headers.get("content-length"), "8");
+    assert.deepEqual([...new Uint8Array(await image.arrayBuffer())], [137, 80, 78, 71, 13, 10, 26, 10]);
 
     const invalid = { ...draft, title: "bad", mediaIds: [9999] };
     assert.equal((await call(ctx.env, "/api/admin/notifications", { method: "POST", admin: true, body: invalid })).status, 400);

@@ -64,6 +64,7 @@ CREATE TABLE IF NOT EXISTS notifications (
   kind TEXT NOT NULL DEFAULT 'note',
   href TEXT,
   pinned INTEGER NOT NULL DEFAULT 0,
+  sort_order INTEGER NOT NULL DEFAULT 0,
   media TEXT NOT NULL DEFAULT '[]',
   published INTEGER NOT NULL DEFAULT 1,
   archived INTEGER NOT NULL DEFAULT 0,
@@ -72,6 +73,7 @@ CREATE TABLE IF NOT EXISTS notifications (
 );
 
 CREATE INDEX IF NOT EXISTS notifications_public_archive ON notifications (published, archived, id DESC);
+CREATE INDEX IF NOT EXISTS notifications_public_order ON notifications (published, archived, pinned DESC, sort_order DESC, id DESC);
 
 CREATE TABLE IF NOT EXISTS notification_reactions (
   notification_id INTEGER NOT NULL REFERENCES notifications(id) ON DELETE CASCADE,

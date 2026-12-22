@@ -171,7 +171,7 @@ async function notificationApi(request, env, url) {
     const whereCursor = Number.isSafeInteger(before) && before > 0 ? " AND id < ?" : "";
     const query = `SELECT id, title, summary, body, kind, href, pinned, media, created_at
       FROM notifications WHERE published = 1 AND archived = 0${whereCursor}
-      ORDER BY id DESC LIMIT ?`;
+      ORDER BY pinned DESC, sort_order DESC, id DESC LIMIT ?`;
     const stmt = env.DB.prepare(query);
     const result = whereCursor
       ? await stmt.bind(before, limit + 1).all()
@@ -273,7 +273,7 @@ async function notificationApi(request, env, url) {
   }
   if (url.pathname === "/api/admin/notifications" && request.method === "GET") {
     const result = await env.DB.prepare(
-      "SELECT id, title, summary, body, kind, href, pinned, media, published, archived, created_at FROM notifications ORDER BY id DESC LIMIT 500",
+      "SELECT id, title, summary, body, kind, href, pinned, media, published, archived, sort_order, created_at FROM notifications ORDER BY sort_order DESC, id DESC LIMIT 500",
     ).all();
     const rows = result.results || [];
     const reactions = await notificationReactionSummary(env, rows.map((row) => Number(row.id)), "");
@@ -302,9 +302,34 @@ async function notificationApi(request, env, url) {
     if (media.length !== mediaIds.length) return privateJson({ error: "invalid_media" }, 400);
     const now = Math.floor(Date.now() / 1000);
     const result = await env.DB.prepare(
-      "INSERT INTO notifications (title, summary, body, kind, href, pinned, media, published, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
+      `INSERT INTO notifications (title, summary, body, kind, href, pinned, media, published, sort_order, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, COALESCE((SELECT MAX(sort_order) FROM notifications WHERE published = 1 AND archived = 0), 0) + 1, ?, ?) RETURNING id`,
     ).bind(title, summary, body, kind, href, Number(input.pinned), JSON.stringify(mediaIds), Number(input.published), now, now).first();
     return privateJson({ id: result?.id }, 201);
+  }
+
+  if (url.pathname === "/api/admin/notifications/reorder" && request.method === "POST") {
+    const input = await readJson(request);
+    if (!input || !Array.isArray(input.ids) || input.ids.length > 500 ||
+        !input.ids.every((id) => Number.isSafeInteger(id) && id > 0) || new Set(input.ids).size !== input.ids.length) {
+      return privateJson({ error: "invalid_order" }, 400);
+    }
+    const current = await env.DB.prepare(
+      "SELECT id FROM notifications WHERE published = 1 AND archived = 0",
+    ).all();
+    const currentIds = new Set((current.results || []).map((row) => Number(row.id)));
+    if (currentIds.size !== input.ids.length || input.ids.some((id) => !currentIds.has(id))) {
+      return privateJson({ error: "stale_order" }, 409);
+    }
+    if (input.ids.length) {
+      const updates = input.ids.map((id, index) => env.DB.prepare(
+          "UPDATE notifications SET sort_order = ? WHERE id = ? AND published = 1 AND archived = 0",
+        ).bind(input.ids.length - index, id));
+      for (let offset = 0; offset < updates.length; offset += 100) {
+        await env.DB.batch(updates.slice(offset, offset + 100));
+      }
+    }
+    return privateJson({ ok: true });
   }
 
   const match = url.pathname.match(/^\/api\/admin\/notifications\/(\d+)$/);
@@ -336,7 +361,7 @@ async function notificationApi(request, env, url) {
     const summary = validText(input.summary ?? "", 280, true);
     const body = validText(input.body, 16000);
     const href = validHref(input.href);
-    const existing = await env.DB.prepare("SELECT media FROM notifications WHERE id = ?").bind(id).first();
+    const existing = await env.DB.prepare("SELECT media, published, sort_order FROM notifications WHERE id = ?").bind(id).first();
     const mediaIds = input.mediaIds === undefined
       ? safeMediaJson(existing?.media)
       : validMediaIds(input.mediaIds);
@@ -349,10 +374,17 @@ async function notificationApi(request, env, url) {
     }
     const media = await mediaForIds(env, mediaIds);
     if (media.length !== mediaIds.length) return privateJson({ error: "invalid_media" }, 400);
+    let sortOrder = Number(existing?.sort_order || 0);
+    if (!existing?.published && input.published) {
+      const nextOrder = await env.DB.prepare(
+        "SELECT COALESCE(MAX(sort_order), 0) + 1 AS next_order FROM notifications WHERE published = 1 AND archived = 0",
+      ).first();
+      sortOrder = Number(nextOrder?.next_order || 1);
+    }
     const result = await env.DB.prepare(
-      "UPDATE notifications SET title = ?, summary = ?, body = ?, kind = ?, href = ?, pinned = ?, media = ?, published = ?, archived = COALESCE(?, archived), updated_at = ? WHERE id = ?",
+      "UPDATE notifications SET title = ?, summary = ?, body = ?, kind = ?, href = ?, pinned = ?, media = ?, published = ?, archived = COALESCE(?, archived), sort_order = ?, updated_at = ? WHERE id = ?",
     ).bind(title, summary, body, kind, href, Number(input.pinned), JSON.stringify(mediaIds), Number(input.published),
-      archived === null ? null : Number(archived), Math.floor(Date.now() / 1000), id).run();
+      archived === null ? null : Number(archived), sortOrder, Math.floor(Date.now() / 1000), id).run();
     if (!result.meta?.changes) return privateJson({ error: "notification_not_found" }, 404);
     return privateJson({ ok: true });
   }
@@ -551,11 +583,12 @@ async function saveTicketFiles(env, ticketId, messageId, files, now) {
 function attachmentResponse(row) {
   const filename = encodeURIComponent(safeUploadName(row.original_name)).replace(/'/g, "%27");
   const inline = IMAGE_TYPES.has(row.media_type) ? "inline" : "attachment";
-  return new Response(row.data, {
+  const data = blobBytes(row.data);
+  return new Response(data, {
     headers: {
       "content-type": row.media_type,
       "content-disposition": `${inline}; filename*=UTF-8''${filename}`,
-      "content-length": String(row.size),
+      "content-length": String(data.byteLength),
       "cache-control": "private, no-store",
       "x-content-type-options": "nosniff",
       "access-control-allow-origin": "*",
@@ -563,6 +596,15 @@ function attachmentResponse(row) {
       "access-control-allow-headers": "authorization, content-type",
     },
   });
+}
+
+function blobBytes(value) {
+  if (value instanceof ArrayBuffer) return new Uint8Array(value.slice(0));
+  if (ArrayBuffer.isView(value)) {
+    return new Uint8Array(value.buffer.slice(value.byteOffset, value.byteOffset + value.byteLength));
+  }
+  if (Array.isArray(value)) return Uint8Array.from(value);
+  return new Uint8Array();
 }
 
 async function postMediaApi(request, env, url) {

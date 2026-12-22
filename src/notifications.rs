@@ -8,6 +8,26 @@ use std::time::{Duration, Instant};
 pub const NOTIFICATIONS_URL: &str =
     "https://waywardfucker.waywardfckr.workers.dev/api/notifications";
 const PAGE_SIZE: usize = 25;
+const NORMAL_REFRESH_INTERVAL: Duration = Duration::from_secs(15 * 60);
+const FAILED_REQUEST_RETRY_INTERVAL: Duration = Duration::from_secs(30);
+
+fn notification_retry_delay(failed: bool) -> Duration {
+    if failed {
+        FAILED_REQUEST_RETRY_INTERVAL
+    } else {
+        NORMAL_REFRESH_INTERVAL
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub struct MediaAsset {
+    pub id: i64,
+    pub name: String,
+    #[serde(rename = "mediaType")]
+    pub media_type: String,
+    pub size: usize,
+    pub url: String,
+}
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 pub struct Notification {
@@ -24,6 +44,8 @@ pub struct Notification {
     pub created_at: Option<String>,
     #[serde(default)]
     pub pinned: bool,
+    #[serde(default)]
+    pub media: Vec<MediaAsset>,
 }
 
 #[derive(Deserialize)]
@@ -47,6 +69,7 @@ struct PendingRequest {
 
 pub struct Center {
     items: Vec<Notification>,
+    markdown_cache: egui_commonmark::CommonMarkCache,
     read_ids: HashSet<i64>,
     expanded_ids: HashSet<i64>,
     pending: Option<PendingRequest>,
@@ -61,6 +84,7 @@ impl Center {
     pub fn new(read_ids: &[i64]) -> Self {
         Self {
             items: Vec::new(),
+            markdown_cache: egui_commonmark::CommonMarkCache::default(),
             read_ids: read_ids.iter().copied().collect(),
             expanded_ids: HashSet::new(),
             pending: None,
@@ -72,11 +96,12 @@ impl Center {
         }
     }
 
-    /// Обновляет ленту не чаще раза в 15 минут, пока окно программы открыто.
+    /// Проверяет обновления каждые 15 минут и повторяет неудачный запрос через 30 секунд.
     pub fn start_if_needed(&mut self) {
+        let interval = notification_retry_delay(self.error);
         let due = self
             .last_request
-            .is_none_or(|last| last.elapsed() >= Duration::from_secs(900));
+            .is_none_or(|last| last.elapsed() >= interval);
         if due && !self.loading {
             self.refresh();
         }
@@ -111,15 +136,7 @@ impl Center {
         let spawned = thread::Builder::new()
             .name("notifications".into())
             .spawn(move || {
-                let result = (|| -> Result<PageResponse, ()> {
-                    let response = ureq::get(&url)
-                        .timeout(Duration::from_secs(8))
-                        .call()
-                        .map_err(|_| ())?;
-                    let text = response.into_string().map_err(|_| ())?;
-                    serde_json::from_str(&text).map_err(|_| ())
-                })();
-                let _ = tx.send(result);
+                let _ = tx.send(fetch_page(&url));
             });
         if spawned.is_ok() {
             self.pending = Some(PendingRequest { rx, kind });
@@ -236,6 +253,7 @@ impl Center {
         for (index, item) in self.items.iter().enumerate() {
             let is_read = self.read_ids.contains(&item.id);
             let expanded = self.expanded_ids.contains(&item.id);
+            let title = without_emoji_variation_selectors(&item.title);
             let accent = match item.kind.as_str() {
                 "important" => Color32::from_rgb(246, 182, 76),
                 "release" => Color32::from_rgb(80, 218, 175),
@@ -300,7 +318,7 @@ impl Center {
                             });
                             ui.add_space(3.0);
                             ui.horizontal(|ui| {
-                                ui.label(RichText::new(&item.title).size(18.0).strong());
+                                ui.label(RichText::new(title).size(18.0).strong());
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
@@ -324,11 +342,40 @@ impl Center {
                                 ui.add_space(8.0);
                                 if !item.summary.trim().is_empty() {
                                     ui.label(
-                                        RichText::new(&item.summary).strong().color(palette_dim()),
+                                        RichText::new(without_emoji_variation_selectors(
+                                            &item.summary,
+                                        ))
+                                        .strong()
+                                        .color(palette_dim()),
                                     );
                                     ui.add_space(5.0);
                                 }
-                                ui.add(egui::Label::new(&item.body).wrap());
+                                // The CommonMark fetch feature loads linked images. Keep author text
+                                // from triggering third-party requests, then append only uploads
+                                // served by this project's media endpoint.
+                                let mut body = without_emoji_variation_selectors(&item.body)
+                                    .replace("![", "\\![");
+                                for media in &item.media {
+                                    if media
+                                        .url
+                                        .strip_prefix("/api/media/")
+                                        .is_some_and(|id| id.parse::<u64>().is_ok())
+                                    {
+                                        let url = format!(
+                                            "https://waywardfucker.waywardfckr.workers.dev{}",
+                                            media.url
+                                        );
+                                        body.push_str(&format!(
+                                            "\n\n![{}]({url})",
+                                            markdown_alt(&media.name)
+                                        ));
+                                    }
+                                }
+                                egui_commonmark::CommonMarkViewer::new().show(
+                                    ui,
+                                    &mut self.markdown_cache,
+                                    &body,
+                                );
                                 if let Some(href) =
                                     item.href.as_deref().filter(|href| safe_https(href))
                                 {
@@ -337,7 +384,10 @@ impl Center {
                                 }
                             } else if !item.summary.trim().is_empty() {
                                 ui.add_space(4.0);
-                                ui.label(RichText::new(&item.summary).color(palette_dim()));
+                                ui.label(
+                                    RichText::new(without_emoji_variation_selectors(&item.summary))
+                                        .color(palette_dim()),
+                                );
                             }
                         });
                     });
@@ -390,6 +440,53 @@ fn safe_https(value: &str) -> bool {
     value.starts_with("https://") && !value.contains('@')
 }
 
+fn markdown_alt(value: &str) -> String {
+    value
+        .replace('\\', "\\\\")
+        .replace('[', "\\[")
+        .replace(']', "\\]")
+        .replace('\n', " ")
+}
+
+fn without_emoji_variation_selectors(text: &str) -> String {
+    text.chars()
+        .filter(|character| !matches!(*character, '\u{fe0e}' | '\u{fe0f}'))
+        .collect::<String>()
+        .replace("🎙", "[микрофон]")
+        .replace("🙂", ":)")
+}
+
+fn fetch_page(url: &str) -> Result<PageResponse, ()> {
+    let response = ureq::get(url)
+        .set("User-Agent", "Voice-Mixer")
+        .set("Accept", "application/json")
+        .timeout(Duration::from_secs(8))
+        .call()
+        .map_err(|_| ())?;
+    let text = response.into_string().map_err(|_| ())?;
+    serde_json::from_str(&text).map_err(|_| ())
+}
+
+fn empty_state_sparkle_vertices(
+    center: egui::Pos2,
+    radius: f32,
+) -> ([egui::Pos2; 4], [egui::Pos2; 4]) {
+    let inner = radius * 0.24;
+    let vertical = [
+        center + egui::vec2(0.0, -radius),
+        center + egui::vec2(inner, 0.0),
+        center + egui::vec2(0.0, radius),
+        center + egui::vec2(-inner, 0.0),
+    ];
+    let horizontal = [
+        center + egui::vec2(radius, 0.0),
+        center + egui::vec2(0.0, inner),
+        center + egui::vec2(-radius, 0.0),
+        center + egui::vec2(0.0, -inner),
+    ];
+    (vertical, horizontal)
+}
+
 fn empty_state(ui: &mut egui::Ui, title: &str, body: &str) {
     egui::Frame::none()
         .fill(Color32::from_rgb(27, 33, 43))
@@ -398,11 +495,20 @@ fn empty_state(ui: &mut egui::Ui, title: &str, body: &str) {
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.vertical_centered(|ui| {
-                ui.label(
-                    RichText::new("✦")
-                        .size(24.0)
-                        .color(Color32::from_rgb(157, 128, 255)),
-                );
+                let (icon_rect, _) = ui.allocate_exact_size(egui::vec2(28.0, 28.0), Sense::hover());
+                let color = Color32::from_rgb(157, 128, 255);
+                let (vertical, horizontal) = empty_state_sparkle_vertices(icon_rect.center(), 8.0);
+                let painter = ui.painter();
+                painter.add(egui::Shape::convex_polygon(
+                    vertical.to_vec(),
+                    color,
+                    Stroke::NONE,
+                ));
+                painter.add(egui::Shape::convex_polygon(
+                    horizontal.to_vec(),
+                    color,
+                    Stroke::NONE,
+                ));
                 ui.label(RichText::new(title).strong());
                 ui.label(RichText::new(body).small().color(palette_dim()));
             });
@@ -413,6 +519,70 @@ fn empty_state(ui: &mut egui::Ui, title: &str, body: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn public_feed_request_uses_the_voice_mixer_user_agent() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut request = String::new();
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if line == "\r\n" || line.is_empty() {
+                    break;
+                }
+                request.push_str(&line);
+            }
+
+            let body = r#"{"notifications":[],"hasMore":false}"#;
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            )
+            .unwrap();
+            request
+        });
+
+        let page = fetch_page(&format!("http://{address}/api/notifications")).unwrap();
+        assert!(page.notifications.is_empty());
+        assert!(!page.has_more);
+        let request = server.join().unwrap();
+        assert!(request.contains("User-Agent: Voice-Mixer\r\n"));
+        assert!(request.contains("Accept: application/json\r\n"));
+    }
+
+    #[test]
+    fn failed_feed_requests_retry_faster_than_normal_refreshes() {
+        assert_eq!(notification_retry_delay(false), Duration::from_secs(900));
+        assert_eq!(notification_retry_delay(true), Duration::from_secs(30));
+    }
+
+    #[test]
+    fn empty_state_sparkle_uses_centered_vector_diamonds() {
+        let center = egui::pos2(12.0, 20.0);
+        let (vertical, horizontal) = empty_state_sparkle_vertices(center, 8.0);
+
+        assert_eq!(vertical[0], egui::pos2(12.0, 12.0));
+        assert_eq!(vertical[2], egui::pos2(12.0, 28.0));
+        assert_eq!(horizontal[0], egui::pos2(20.0, 20.0));
+        assert_eq!(horizontal[2], egui::pos2(4.0, 20.0));
+    }
+
+    #[test]
+    fn unsupported_emoji_are_mapped_to_glyphs_present_in_all_interface_fonts() {
+        assert_eq!(
+            without_emoji_variation_selectors("🎙️ кофе 🙂 ☕"),
+            "[микрофон] кофе :) ☕"
+        );
+    }
 
     #[test]
     fn page_response_accepts_optional_summary_and_pin_fields() {

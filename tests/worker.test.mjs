@@ -250,6 +250,32 @@ test("only archived notifications can be permanently deleted", async () => {
   } finally { ctx.restore(); }
 });
 
+test("permanent archive deletion removes media no longer used by any post", async () => {
+  const ctx = await setup();
+  try {
+    const upload = new FormData();
+    upload.append("file", new Blob([Uint8Array.from([137, 80, 78, 71, 13, 10, 26, 10])], { type: "image/png" }), "cover.png");
+    const media = await (await callForm(ctx.env, "/api/admin/post-media", upload, { admin: true })).json();
+    const created = await call(ctx.env, "/api/admin/notifications", {
+      method: "POST", admin: true,
+      body: { title: "С изображением", summary: "", body: "Текст", kind: "note", href: null, pinned: false, published: true, mediaIds: [media.id] },
+    });
+    const { id } = await created.json();
+    const reused = await call(ctx.env, "/api/admin/notifications", {
+      method: "POST", admin: true,
+      body: { title: "Повторное использование", summary: "", body: "Текст", kind: "note", href: null, pinned: false, published: true, mediaIds: [media.id] },
+    });
+    const { id: secondId } = await reused.json();
+    await call(ctx.env, `/api/admin/notifications/${id}`, { method: "DELETE", admin: true });
+    const removed = await call(ctx.env, `/api/admin/notifications/${id}?permanent=true`, { method: "DELETE", admin: true });
+    assert.equal(removed.status, 200);
+    assert.equal((await call(ctx.env, `/api/admin/post-media/${media.id}`, { method: "GET", admin: true })).status, 200);
+    await call(ctx.env, `/api/admin/notifications/${secondId}`, { method: "DELETE", admin: true });
+    await call(ctx.env, `/api/admin/notifications/${secondId}?permanent=true`, { method: "DELETE", admin: true });
+    assert.equal((await call(ctx.env, `/api/admin/post-media/${media.id}`, { method: "GET", admin: true })).status, 404);
+  } finally { ctx.restore(); }
+});
+
 test("ticket conversations are account-authenticated and filter by support status", async () => {
   const ctx = await setup();
   try {

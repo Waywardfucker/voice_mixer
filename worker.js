@@ -273,7 +273,7 @@ async function notificationApi(request, env, url) {
   }
   if (url.pathname === "/api/admin/notifications" && request.method === "GET") {
     const result = await env.DB.prepare(
-      "SELECT id, title, summary, body, kind, href, pinned, media, published, archived, sort_order, created_at FROM notifications ORDER BY sort_order DESC, id DESC LIMIT 500",
+      "SELECT id, title, summary, body, kind, href, pinned, media, published, archived, sort_order, created_at FROM notifications ORDER BY pinned DESC, sort_order DESC, id DESC LIMIT 500",
     ).all();
     const rows = result.results || [];
     const reactions = await notificationReactionSummary(env, rows.map((row) => Number(row.id)), "");
@@ -337,12 +337,20 @@ async function notificationApi(request, env, url) {
     const id = Number(match[1]);
     if (!Number.isSafeInteger(id) || id < 1) return privateJson({ error: "invalid_id" }, 400);
     if (request.method === "DELETE") {
-      const current = await env.DB.prepare("SELECT archived FROM notifications WHERE id = ?")
+      const current = await env.DB.prepare("SELECT archived, media FROM notifications WHERE id = ?")
         .bind(id).first();
       if (!current) return privateJson({ error: "notification_not_found" }, 404);
       if (url.searchParams.get("permanent") === "true") {
         if (!current.archived) return privateJson({ error: "archive_before_delete" }, 409);
+        const mediaIds = safeMediaJson(current.media);
         await env.DB.prepare("DELETE FROM notifications WHERE id = ? AND archived = 1").bind(id).run();
+        if (mediaIds.length) {
+          const remaining = await env.DB.prepare("SELECT media FROM notifications").all();
+          for (const mediaId of mediaIds) {
+            const stillUsed = (remaining.results || []).some((row) => safeMediaJson(row.media).includes(mediaId));
+            if (!stillUsed) await env.DB.prepare("DELETE FROM post_media WHERE id = ?").bind(mediaId).run();
+          }
+        }
         return privateJson({ deleted: true });
       }
       await env.DB.prepare("UPDATE notifications SET archived = 1, updated_at = ? WHERE id = ?")

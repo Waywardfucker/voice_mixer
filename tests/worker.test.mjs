@@ -634,11 +634,16 @@ test("role and counter migrations preserve existing admin accounts", async () =>
     ).run();
     db.exec(await readFile(new URL("../migrations/0006_usage_counters_and_notes.sql", import.meta.url), "utf8"));
     db.exec(await readFile(new URL("../migrations/0007_custom_admin_roles.sql", import.meta.url), "utf8"));
+    db.exec(await readFile(new URL("../migrations/0008_worker_password_iterations.sql", import.meta.url), "utf8"));
     const userColumns = db.prepare("PRAGMA table_info(users)").all().map((row) => row.name);
     assert.ok(userColumns.includes("admin_note"));
     const owner = db.prepare("SELECT id, username, role FROM admin_accounts WHERE username = 'owner'").get();
     assert.equal(owner.id, 1);
     assert.equal(owner.role, "owner");
+    const iterationDefault = db.prepare(
+      "SELECT dflt_value FROM pragma_table_info('admin_accounts') WHERE name = 'password_iterations'",
+    ).get().dflt_value;
+    assert.equal(Number(iterationDefault), 100000);
     assert.equal(db.prepare("SELECT COUNT(*) AS count FROM admin_roles WHERE builtin = 1").get().count, 5);
     db.prepare(
       "INSERT INTO admin_roles (key, name, description, permissions, builtin, sort_order, created_at, updated_at) VALUES ('custom', 'Своя', '', '[]', 0, 60, 1, 1)",
@@ -646,4 +651,10 @@ test("role and counter migrations preserve existing admin accounts", async () =>
     db.prepare("UPDATE admin_accounts SET role = 'custom' WHERE id = 1").run();
     assert.equal(db.prepare("SELECT role FROM admin_accounts WHERE id = 1").get().role, "custom");
   } finally { db.close(); }
+});
+
+test("admin password hashing stays within the Cloudflare WebCrypto limit", async () => {
+  const source = await readFile(new URL("../worker.js", import.meta.url), "utf8");
+  const iterations = Number(source.match(/const ADMIN_PBKDF2_ITERATIONS = (\d+);/)?.[1]);
+  assert.equal(iterations, 100000);
 });

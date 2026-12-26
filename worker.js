@@ -109,7 +109,8 @@ const DEFAULT_ADMIN_ROLES = Object.freeze({
   },
 });
 const ADMIN_PASSWORD_MIN = 12;
-const ADMIN_PBKDF2_ITERATIONS = 210000;
+// Cloudflare WebCrypto rejects PBKDF2 iteration counts above 100000.
+const ADMIN_PBKDF2_ITERATIONS = 100000;
 const ADMIN_USERNAME_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]{2,39}$/;
 
 function base32Encode(bytes) {

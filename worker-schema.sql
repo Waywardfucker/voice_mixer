@@ -181,7 +181,7 @@ CREATE TABLE IF NOT EXISTS admin_accounts (
   display_name TEXT NOT NULL DEFAULT '',
   password_hash TEXT NOT NULL,
   password_salt TEXT NOT NULL,
-  password_iterations INTEGER NOT NULL DEFAULT 210000,
+  password_iterations INTEGER NOT NULL DEFAULT 100000,
   totp_secret TEXT,
   totp_pending TEXT,
   role TEXT NOT NULL DEFAULT 'viewer',

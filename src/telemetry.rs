@@ -28,10 +28,26 @@ const ERROR_CODES: &[&str] = &[
     "notification_feed_failed",
 ];
 
+const COUNTER_NAMES: &[&str] = &[
+    "mixer_seconds",
+    "sounds_played",
+    "voice_seconds",
+    "voice_activations",
+    "profiles_saved",
+    "voice_presets_created",
+    "soundpad_clips_added",
+    "hotkey_bindings_set",
+    "theme_switches",
+    "font_switches",
+    "ai_models_installed",
+    "ai_presets_created",
+];
+
 pub struct Reporter {
     attempted_day: Option<String>,
     pending_features: HashMap<&'static str, u32>,
     pending_errors: HashMap<&'static str, u32>,
+    pending_counters: HashMap<&'static str, u64>,
     last_flush: Option<Instant>,
 }
 
@@ -41,6 +57,7 @@ impl Reporter {
             attempted_day: (!last_day.is_empty()).then(|| last_day.to_owned()),
             pending_features: HashMap::new(),
             pending_errors: HashMap::new(),
+            pending_counters: HashMap::new(),
             last_flush: None,
         }
     }
@@ -59,6 +76,14 @@ impl Reporter {
         }
     }
 
+    pub fn record_counter(&mut self, name: &'static str, value: u64) {
+        if value == 0 || !COUNTER_NAMES.contains(&name) {
+            return;
+        }
+        let total = self.pending_counters.entry(name).or_default();
+        *total = total.saturating_add(value).min(1_000_000_000);
+    }
+
     /// Sends one daily version heartbeat plus coarse feature/error categories.
     pub fn send_if_due(&mut self, enabled: bool, session_token: &str) -> Option<String> {
         if !enabled || session_token.is_empty() {
@@ -67,7 +92,9 @@ impl Reporter {
 
         let day = chrono::Utc::now().date_naive().to_string();
         let daily_due = self.attempted_day.as_deref() != Some(day.as_str());
-        let has_events = !self.pending_features.is_empty() || !self.pending_errors.is_empty();
+        let has_events = !self.pending_features.is_empty()
+            || !self.pending_errors.is_empty()
+            || !self.pending_counters.is_empty();
         let flush_due = self
             .last_flush
             .is_none_or(|last| last.elapsed() >= FLUSH_INTERVAL);
@@ -85,11 +112,17 @@ impl Reporter {
             .iter()
             .map(|(code, count)| serde_json::json!({"code": code, "count": count}))
             .collect();
+        let counters: Vec<_> = self
+            .pending_counters
+            .iter()
+            .map(|(name, value)| serde_json::json!({"name": name, "value": value}))
+            .collect();
         let payload = serde_json::json!({
             "version": env!("CARGO_PKG_VERSION"),
             "platform": platform_label(),
             "features": features,
             "errors": errors,
+            "counters": counters,
         })
         .to_string();
 
@@ -97,16 +130,20 @@ impl Reporter {
         let started = thread::Builder::new()
             .name("usage-counter".into())
             .spawn(move || {
-                let _ = ureq::post(METRICS_URL)
-                    .timeout(Duration::from_secs(6))
-                    .set("authorization", &format!("Bearer {session_token}"))
-                    .set("content-type", "application/json")
-                    .send_string(&payload);
+                let _ = crate::net::request_with_retry(|| {
+                    crate::net::agent()
+                        .post(METRICS_URL)
+                        .timeout(Duration::from_secs(8))
+                        .set("authorization", &format!("Bearer {session_token}"))
+                        .set("content-type", "application/json")
+                        .send_string(&payload)
+                });
             });
 
         if started.is_ok() {
             self.pending_features.clear();
             self.pending_errors.clear();
+            self.pending_counters.clear();
             self.last_flush = Some(Instant::now());
             if daily_due {
                 self.attempted_day = Some(day.clone());
@@ -134,6 +171,7 @@ mod tests {
     #[test]
     fn metric_allowlists_exclude_free_form_error_content() {
         assert!(FEATURES.contains(&"voice_effects"));
+        assert!(COUNTER_NAMES.contains(&"sounds_played"));
         assert!(ERROR_CODES.contains(&"audio_input_unavailable"));
         assert!(!ERROR_CODES.contains(&"C:\\Users\\name\\recording.wav"));
     }

@@ -1,0 +1,53 @@
+name: Sync verified model catalog
+
+on:
+  schedule:
+    - cron: '17 4 * * *'
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - models/registry.json
+      - models/sync_catalog.py
+      - tests/test_model_catalog.py
+      - .github/workflows/sync-model-catalog.yml
+
+permissions:
+  contents: write
+
+concurrency:
+  group: model-catalog
+  cancel-in-progress: true
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Test catalog synchronization
+        run: python -m unittest tests/test_model_catalog.py
+
+      - name: Refresh catalog from GitHub releases
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python models/sync_catalog.py
+
+      - name: Commit catalog changes
+        run: |
+          if git diff --quiet -- models/catalog.json models/README.md; then
+            echo "Catalog is already up to date."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add models/catalog.json models/README.md
+          git commit -m "Обновить каталог ИИ-моделей"
+          git push origin HEAD:main

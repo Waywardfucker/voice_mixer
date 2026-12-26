@@ -8,7 +8,7 @@
 
 **Скачать** · [Windows](https://github.com/Waywardfucker/voice_mixer/releases/latest/download/voice-mixer.exe) · [Linux x86_64](https://github.com/Waywardfucker/voice_mixer/releases/latest/download/voice-mixer-linux-x86_64.tar.gz) · [все файлы и SHA-256](https://github.com/Waywardfucker/voice_mixer/releases/latest)
 
-[Сайт проекта](https://waywardfucker.github.io/voice_mixer/) · [Руководство по Linux](linux/README.md) · [Техническое руководство](docs/technical-guide.md) · [Видео на YouTube](https://www.youtube.com/@VOICEMIXER)
+[Сайт проекта](https://waywardfucker.github.io/voice_mixer/) · [Каталог ИИ-моделей](models/README.md) · [Руководство по Linux](linux/README.md) · [Техническое руководство](docs/technical-guide.md) · [Видео на YouTube](https://www.youtube.com/@VOICEMIXER)
 
 **Перед загрузкой:** для запуска нужен вход через GitHub. Приложение отправляет счётчик запусков, использование основных функций и ограниченные коды ошибок, привязанные к GitHub-аккаунту. Аудио, имена файлов и тексты ошибок не отправляются. [Что собирается и как используются данные](PRIVACY.md).
 
@@ -56,6 +56,7 @@ Voice Mixer складывает несколько звуковых источ�
 - Отдельная громкость микрофона, приложений и звуков Soundpad.
 - Шумоподавление, фильтры и эквалайзер для микрофона.
 - Голосовые эффекты и горячие клавиши.
+- Локальные RVC-модели на Linux, отдельные папка и пресеты, импорт перетаскиванием и синхронизируемый каталог моделей с GitHub.
 - Настраиваемые профили и темы оформления.
 - Локальные настройки. Программа не сохраняет запись микрофона.
 
@@ -63,6 +64,7 @@ Voice Mixer складывает несколько звуковых источ�
 
 - [Сайт проекта с QR-кодами](https://waywardfucker.github.io/voice_mixer/)
 - [YouTube-канал Voice Mixer](https://www.youtube.com/@VOICEMIXER)
+- [Верифицированный каталог ИИ-моделей и инструкция по формату пакетов](models/README.md)
 - [Исходный код и релизы](https://github.com/Waywardfucker/voice_mixer)
 - [Поддержать разработку через DonateX](https://donatex.gg/donate/waywardfucker)
 - [Написать автору в Telegram](https://t.me/waywardFK). Там публикуются редко, это дополнительный способ связи.

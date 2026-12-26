@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { createHmac } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { DatabaseSync } from "node:sqlite";
 import worker from "../worker.js";
@@ -40,17 +41,44 @@ async function setup() {
   return { db, env, restore: () => { globalThis.fetch = originalFetch; db.close(); } };
 }
 
-async function call(env, path, { method = "GET", body, token, admin } = {}) {
+async function call(env, path, { method = "GET", body, token, admin, actor, headers: extraHeaders } = {}) {
   const headers = new Headers();
   if (body !== undefined) headers.set("content-type", "application/json");
   if (token) headers.set("authorization", `Bearer ${token}`);
   if (admin) headers.set("authorization", `Bearer ${env.ADMIN_API_TOKEN}`);
+  if (actor) headers.set("x-admin-actor-id", String(actor));
+  for (const [name, value] of Object.entries(extraHeaders || {})) headers.set(name, value);
   const request = new Request(`https://worker.test${path}`, {
     method,
     headers,
     body: body === undefined ? undefined : JSON.stringify(body),
   });
   return worker.fetch(request, env, { waitUntil() {} });
+}
+
+function base32Decode(value) {
+  const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+  let bits = "";
+  for (const char of value.toUpperCase().replace(/=+$/g, "")) {
+    bits += alphabet.indexOf(char).toString(2).padStart(5, "0");
+  }
+  const bytes = [];
+  for (let offset = 0; offset + 8 <= bits.length; offset += 8) {
+    bytes.push(parseInt(bits.slice(offset, offset + 8), 2));
+  }
+  return Buffer.from(bytes);
+}
+
+function totp(secret, now = Date.now()) {
+  const message = Buffer.alloc(8);
+  message.writeBigUInt64BE(BigInt(Math.floor(now / 30_000)));
+  const digest = createHmac("sha1", base32Decode(secret)).update(message).digest();
+  const offset = digest[digest.length - 1] & 0x0f;
+  const binary = ((digest[offset] & 0x7f) << 24) |
+    ((digest[offset + 1] & 0xff) << 16) |
+    ((digest[offset + 2] & 0xff) << 8) |
+    (digest[offset + 3] & 0xff);
+  return String(binary % 1_000_000).padStart(6, "0");
 }
 
 async function callForm(env, path, form, { token, admin } = {}) {
@@ -76,7 +104,10 @@ test("GitHub session, daily launch counts, and function aggregates are account s
     const refreshedExpiry = JSON.parse(Buffer.from(refreshed.sessionToken.split(".")[1], "base64url").toString()).exp;
     assert.ok(refreshedExpiry >= originalExpiry);
 
-    const payload = { version: "0.9.1", platform: "windows", features: [{ name: "soundpad", count: 2 }], errors: [] };
+    const payload = {
+      version: "0.9.1", platform: "windows", features: [{ name: "soundpad", count: 2 }], errors: [],
+      counters: [{ name: "sounds_played", value: 3 }, { name: "mixer_seconds", value: 120 }],
+    };
     assert.equal((await call(ctx.env, "/api/metrics", { method: "POST", body: payload })).status, 401);
     const first = await call(ctx.env, "/api/metrics", { method: "POST", token: session.sessionToken, body: payload });
     assert.equal(first.status, 202);
@@ -91,6 +122,23 @@ test("GitHub session, daily launch counts, and function aggregates are account s
     assert.equal(stats.totalUsers, 1);
     assert.equal(stats.features[0].feature, "soundpad");
     assert.equal(stats.features[0].events, 4);
+    assert.deepEqual(
+      stats.counterTotals.map((row) => [row.metric, row.value, row.users]),
+      [["mixer_seconds", 240, 1], ["sounds_played", 6, 1]],
+    );
+
+    const filtered = await (await call(ctx.env, "/api/admin/users?q=TEST&state=active", { admin: true })).json();
+    assert.equal(filtered.total, 1);
+    assert.equal(filtered.users[0].adminNote, "");
+    const detail = await (await call(ctx.env, "/api/admin/users/4210", { admin: true })).json();
+    assert.equal(detail.user.login, "test-user");
+    assert.equal(detail.counters.find((row) => row.metric === "sounds_played").value, 6);
+    assert.equal(detail.activity.length, 1);
+    await call(ctx.env, "/api/admin/users/4210", {
+      method: "PATCH", admin: true, body: { adminNote: "Постоянный участник тестов" },
+    });
+    const noted = await (await call(ctx.env, "/api/admin/users/4210", { admin: true })).json();
+    assert.equal(noted.user.adminNote, "Постоянный участник тестов");
   } finally { ctx.restore(); }
 });
 
@@ -384,4 +432,218 @@ test("admin can upload post images and public media only resolves while attached
     await call(ctx.env, `/api/admin/notifications/1`, { method: "PATCH", admin: true, body: { ...draft, published: false, mediaIds: [] } });
     assert.equal((await call(ctx.env, `/api/admin/post-media/${media.id}`, { method: "DELETE", admin: true })).status, 200);
   } finally { ctx.restore(); }
+});
+
+test("admin accounts bootstrap, authenticate, assign roles and rotate passwords and 2FA", async () => {
+  const ctx = await setup();
+  try {
+    const ownerSecret = "JBSWY3DPEHPK3PXP";
+    const ownerPassword = "owner-password-123";
+    const bootstrap = await call(ctx.env, "/api/admin/accounts/bootstrap", {
+      method: "POST", admin: true,
+      body: { username: "Owner", displayName: "Владелец", password: ownerPassword, totpSecret: ownerSecret },
+    });
+    assert.equal(bootstrap.status, 201);
+    const owner = (await bootstrap.json()).account;
+    assert.equal(owner.role, "owner");
+    assert.equal(owner.hasTotp, true);
+    assert.equal((await call(ctx.env, "/api/admin/accounts/bootstrap", {
+      method: "POST", admin: true,
+      body: { username: "another", password: ownerPassword, totpSecret: ownerSecret },
+    })).status, 409);
+
+    const ownerLogin = await call(ctx.env, "/api/admin/accounts/authenticate", {
+      method: "POST", admin: true,
+      body: { username: "owner", password: ownerPassword, otp: totp(ownerSecret) },
+    });
+    assert.equal(ownerLogin.status, 200);
+    assert.equal((await call(ctx.env, "/api/admin/accounts/authenticate", {
+      method: "POST", admin: true,
+      body: { username: "owner", password: ownerPassword, otp: "000000" },
+    })).status, 401);
+
+    const created = await call(ctx.env, "/api/admin/accounts", {
+      method: "POST", admin: true, actor: owner.id,
+      body: { username: "editor", displayName: "Редактор", password: "editor-password-123", role: "editor", requireTotp: false },
+    });
+    assert.equal(created.status, 201);
+    const editor = (await created.json()).account;
+    assert.equal(editor.hasTotp, false);
+    assert.equal((await call(ctx.env, "/api/admin/accounts", { admin: true, actor: editor.id })).status, 403);
+
+    const editorLogin = await call(ctx.env, "/api/admin/accounts/authenticate", {
+      method: "POST", admin: true,
+      body: { username: "editor", password: "editor-password-123", otp: "" },
+    });
+    assert.equal(editorLogin.status, 200);
+    const setup = await call(ctx.env, "/api/admin/accounts/self/totp/setup", {
+      method: "POST", admin: true, actor: editor.id,
+      body: { currentPassword: "editor-password-123", otp: "" },
+    });
+    assert.equal(setup.status, 200);
+    const editorSecret = (await setup.json()).secret;
+    const enable = await call(ctx.env, "/api/admin/accounts/self/totp/enable", {
+      method: "POST", admin: true, actor: editor.id, body: { otp: totp(editorSecret) },
+    });
+    assert.equal(enable.status, 200);
+    assert.equal((await enable.json()).sessionVersion, 2);
+
+    const changed = await call(ctx.env, "/api/admin/accounts/self/password", {
+      method: "POST", admin: true, actor: editor.id,
+      body: { currentPassword: "editor-password-123", newPassword: "editor-password-456", otp: totp(editorSecret) },
+    });
+    assert.equal(changed.status, 200);
+    assert.equal((await call(ctx.env, "/api/admin/accounts/authenticate", {
+      method: "POST", admin: true,
+      body: { username: "editor", password: "editor-password-123", otp: totp(editorSecret) },
+    })).status, 401);
+    assert.equal((await call(ctx.env, "/api/admin/accounts/authenticate", {
+      method: "POST", admin: true,
+      body: { username: "editor", password: "editor-password-456", otp: totp(editorSecret) },
+    })).status, 200);
+
+    assert.equal((await call(ctx.env, `/api/admin/accounts/${editor.id}`, {
+      method: "PATCH", admin: true, actor: owner.id, body: { role: "support", active: true },
+    })).status, 200);
+    assert.equal((await call(ctx.env, `/api/admin/accounts/${editor.id}`, {
+      method: "POST", admin: true, actor: owner.id, body: { password: "owner-reset-password-123" },
+    })).status, 404);
+    assert.equal((await call(ctx.env, `/api/admin/accounts/${editor.id}/reset-password`, {
+      method: "POST", admin: true, actor: owner.id, body: { password: "owner-reset-password-123" },
+    })).status, 200);
+    const resetTotp = await call(ctx.env, `/api/admin/accounts/${editor.id}/reset-2fa`, {
+      method: "POST", admin: true, actor: owner.id,
+    });
+    assert.equal(resetTotp.status, 200);
+    const newSecret = (await resetTotp.json()).totp.secret;
+    assert.equal((await call(ctx.env, "/api/admin/accounts/authenticate", {
+      method: "POST", admin: true,
+      body: { username: "editor", password: "owner-reset-password-123", otp: totp(newSecret) },
+    })).status, 200);
+
+    assert.equal((await call(ctx.env, `/api/admin/accounts/${owner.id}`, {
+      method: "PATCH", admin: true, actor: owner.id, body: { role: "admin", active: true },
+    })).status, 409);
+  } finally { ctx.restore(); }
+});
+
+test("custom admin roles control permissions immediately and protect the owner role", async () => {
+  const ctx = await setup();
+  try {
+    const bootstrap = await call(ctx.env, "/api/admin/accounts/bootstrap", {
+      method: "POST", admin: true,
+      body: {
+        username: "owner", displayName: "Владелец", password: "owner-password-123",
+        totpSecret: "JBSWY3DPEHPK3PXP",
+      },
+    });
+    const owner = (await bootstrap.json()).account;
+    const initialRoles = await (await call(ctx.env, "/api/admin/roles", { admin: true, actor: owner.id })).json();
+    assert.equal(initialRoles.roles.length, 5);
+    assert.deepEqual(initialRoles.roles[0].permissions, [
+      "overview.read", "users.manage", "errors.manage", "posts.manage",
+      "tickets.manage", "accounts.manage", "roles.manage",
+    ]);
+
+    const invalid = await call(ctx.env, "/api/admin/roles", {
+      method: "POST", admin: true, actor: owner.id,
+      body: { key: "bad-role", name: "Ошибка", description: "", permissions: ["database.drop"] },
+    });
+    assert.equal(invalid.status, 400);
+    const roleResponse = await call(ctx.env, "/api/admin/roles", {
+      method: "POST", admin: true, actor: owner.id,
+      body: {
+        key: "publisher", name: "Публикатор", description: "Готовит новости",
+        permissions: ["overview.read", "posts.manage"],
+      },
+    });
+    assert.equal(roleResponse.status, 201);
+    const role = (await roleResponse.json()).role;
+    assert.equal(role.builtin, false);
+
+    const created = await call(ctx.env, "/api/admin/accounts", {
+      method: "POST", admin: true, actor: owner.id,
+      body: { username: "publisher", displayName: "Публикатор", password: "publisher-password-123", role: "publisher", requireTotp: false },
+    });
+    assert.equal(created.status, 201);
+    const member = (await created.json()).account;
+    const login = await call(ctx.env, "/api/admin/accounts/authenticate", {
+      method: "POST", admin: true,
+      body: { username: "publisher", password: "publisher-password-123", otp: "" },
+    });
+    const loggedIn = await login.json();
+    assert.deepEqual(loggedIn.permissions, ["overview.read", "posts.manage"]);
+
+    const draft = { title: "Новость", summary: "", body: "Текст", kind: "note", href: null, pinned: false, published: true };
+    assert.equal((await call(ctx.env, "/api/admin/notifications", {
+      method: "POST", admin: true, actor: member.id, body: draft,
+    })).status, 201);
+    assert.equal((await call(ctx.env, "/api/admin/users", { admin: true, actor: member.id })).status, 403);
+    assert.equal((await call(ctx.env, "/api/admin/roles", { admin: true, actor: member.id })).status, 403);
+
+    assert.equal((await call(ctx.env, `/api/admin/roles/${role.key}`, {
+      method: "PATCH", admin: true, actor: owner.id,
+      body: { permissions: ["overview.read", "tickets.manage"] },
+    })).status, 200);
+    const refreshed = await (await call(ctx.env, `/api/admin/accounts/me?id=${member.id}`, { admin: true })).json();
+    assert.deepEqual(refreshed.permissions, ["overview.read", "tickets.manage"]);
+    assert.equal((await call(ctx.env, "/api/admin/notifications", {
+      method: "POST", admin: true, actor: member.id, body: { ...draft, title: "Вторая" },
+    })).status, 403);
+    assert.equal((await call(ctx.env, "/api/admin/tickets", { admin: true, actor: member.id })).status, 200);
+
+    assert.equal((await call(ctx.env, `/api/admin/roles/${role.key}`, {
+      method: "DELETE", admin: true, actor: owner.id,
+    })).status, 409);
+    assert.equal((await call(ctx.env, `/api/admin/roles/owner`, {
+      method: "PATCH", admin: true, actor: owner.id, body: { permissions: [] },
+    })).status, 409);
+    await call(ctx.env, `/api/admin/accounts/${member.id}`, {
+      method: "PATCH", admin: true, actor: owner.id, body: { role: "viewer", active: true },
+    });
+    assert.equal((await call(ctx.env, `/api/admin/roles/${role.key}`, {
+      method: "DELETE", admin: true, actor: owner.id,
+    })).status, 200);
+
+    await call(ctx.env, "/api/admin/roles", {
+      method: "POST", admin: true, actor: owner.id,
+      body: { key: "team-manager", name: "Менеджер", description: "", permissions: ["accounts.manage"] },
+    });
+    const managerResponse = await call(ctx.env, "/api/admin/accounts", {
+      method: "POST", admin: true, actor: owner.id,
+      body: { username: "manager", displayName: "Менеджер", password: "manager-password-123", role: "team-manager", requireTotp: false },
+    });
+    const manager = (await managerResponse.json()).account;
+    const forbiddenOwner = await call(ctx.env, "/api/admin/accounts", {
+      method: "POST", admin: true, actor: manager.id,
+      body: { username: "second-owner", displayName: "", password: "second-owner-password-123", role: "owner", requireTotp: false },
+    });
+    assert.equal(forbiddenOwner.status, 403);
+  } finally { ctx.restore(); }
+});
+
+test("role and counter migrations preserve existing admin accounts", async () => {
+  const db = new DatabaseSync(":memory:");
+  try {
+    db.exec("CREATE TABLE users (github_id TEXT PRIMARY KEY, login TEXT NOT NULL)");
+    db.exec(await readFile(new URL("../migrations/0005_admin_accounts.sql", import.meta.url), "utf8"));
+    db.prepare(
+      `INSERT INTO admin_accounts
+        (username, display_name, password_hash, password_salt, password_iterations, role, active, session_version, created_at, updated_at)
+       VALUES ('owner', 'Владелец', 'hash', 'salt', 210000, 'owner', 1, 1, 1, 1)`,
+    ).run();
+    db.exec(await readFile(new URL("../migrations/0006_usage_counters_and_notes.sql", import.meta.url), "utf8"));
+    db.exec(await readFile(new URL("../migrations/0007_custom_admin_roles.sql", import.meta.url), "utf8"));
+    const userColumns = db.prepare("PRAGMA table_info(users)").all().map((row) => row.name);
+    assert.ok(userColumns.includes("admin_note"));
+    const owner = db.prepare("SELECT id, username, role FROM admin_accounts WHERE username = 'owner'").get();
+    assert.equal(owner.id, 1);
+    assert.equal(owner.role, "owner");
+    assert.equal(db.prepare("SELECT COUNT(*) AS count FROM admin_roles WHERE builtin = 1").get().count, 5);
+    db.prepare(
+      "INSERT INTO admin_roles (key, name, description, permissions, builtin, sort_order, created_at, updated_at) VALUES ('custom', 'Своя', '', '[]', 0, 60, 1, 1)",
+    ).run();
+    db.prepare("UPDATE admin_accounts SET role = 'custom' WHERE id = 1").run();
+    assert.equal(db.prepare("SELECT role FROM admin_accounts WHERE id = 1").get().role, "custom");
+  } finally { db.close(); }
 });

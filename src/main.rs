@@ -1,5 +1,6 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod ai_models;
 mod auth;
 mod config;
 mod donate;
@@ -7,6 +8,9 @@ mod dsp;
 mod engine;
 mod fonts;
 mod github_star;
+#[cfg(target_os = "linux")]
+mod linux_ai_voice;
+mod net;
 mod notifications;
 #[cfg(target_os = "linux")]
 mod pipewire_capture;
@@ -20,6 +24,7 @@ mod update;
 mod voice;
 mod year_stats;
 
+use chrono::Datelike;
 use config::{AppCfg, BindCfg, Config, MicCfg, SoundCfg};
 use eframe::egui::{
     self, vec2, Align, Color32, Layout, RichText, Rounding, Sense, Stroke, TextEdit,
@@ -27,9 +32,9 @@ use eframe::egui::{
 use engine::Shared;
 use global_hotkey::hotkey::HotKey;
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::Sender;
+use std::sync::mpsc::{Receiver, Sender};
 use std::sync::Arc;
 use std::sync::{Mutex, RwLock};
 use std::time::{Duration, Instant};
@@ -709,16 +714,6 @@ fn window_resize_edges(ctx: &egui::Context) {
             ),
         ),
     ];
-    let outline = ctx.layer_painter(egui::LayerId::new(
-        egui::Order::Foreground,
-        egui::Id::new("window_resize_outline"),
-    ));
-    outline.rect_stroke(
-        screen.shrink(1.0),
-        Rounding::ZERO,
-        Stroke::new(1.6_f32, pal().accent_light),
-    );
-
     for (id, direction, cursor, rect) in zones {
         egui::Area::new(egui::Id::new(("window_resize_edge", id)))
             .fixed_pos(rect.min)
@@ -731,11 +726,33 @@ fn window_resize_edges(ctx: &egui::Context) {
                     response.hovered(),
                     ctx.style().animation_time,
                 );
-                ui.painter().rect_filled(
-                    hit_rect,
-                    Rounding::ZERO,
-                    donate::mix(pal().bg, pal().accent, hover * 0.36),
-                );
+                if hover > 0.0 {
+                    let accent = pal().accent;
+                    let light = pal().accent_light;
+                    ui.painter().rect_filled(
+                        hit_rect,
+                        Rounding::ZERO,
+                        Color32::from_rgba_unmultiplied(
+                            accent.r(),
+                            accent.g(),
+                            accent.b(),
+                            (42.0 * hover) as u8,
+                        ),
+                    );
+                    ui.painter().rect_stroke(
+                        hit_rect.shrink(0.5),
+                        Rounding::ZERO,
+                        Stroke::new(
+                            1.5_f32,
+                            Color32::from_rgba_unmultiplied(
+                                light.r(),
+                                light.g(),
+                                light.b(),
+                                (210.0 * hover) as u8,
+                            ),
+                        ),
+                    );
+                }
                 let response = response
                     .on_hover_cursor(cursor)
                     .on_hover_text("Изменить размер окна");
@@ -754,6 +771,21 @@ fn format_duration(seconds: u64) -> String {
     } else {
         format!("{minutes} мин")
     }
+}
+
+fn open_local_folder(path: &std::path::Path) {
+    #[cfg(windows)]
+    let result = std::process::Command::new("explorer").arg(path).spawn();
+    #[cfg(target_os = "linux")]
+    let result = std::process::Command::new("xdg-open").arg(path).spawn();
+    #[cfg(target_os = "macos")]
+    let result = std::process::Command::new("open").arg(path).spawn();
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+    let result: std::io::Result<std::process::Child> = Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "Открытие папки не поддерживается на этой платформе",
+    ));
+    let _ = result;
 }
 
 fn recap_tab_visible(moment: seasonal_time::LocalMoment) -> bool {
@@ -984,11 +1016,30 @@ struct App {
     star_check: github_star::StarChecker,
     notifications: notifications::Center,
     telemetry: telemetry::Reporter,
+    telemetry_tick_at: Instant,
+    telemetry_mixer_seconds: f64,
+    telemetry_stats_year: i32,
+    telemetry_stats_sounds: u64,
+    telemetry_stats_voice_seconds: u64,
+    telemetry_stats_voice_activations: u64,
     reported_error_codes: HashSet<&'static str>,
     auth: auth::AuthManager,
     support_center: support::SupportCenter,
     resume_running: bool,
     authenticated: bool,
+    ai_voice_tab: bool,
+    ai_models: Vec<ai_models::ScannedModel>,
+    ai_scan_rx: Option<Receiver<Vec<ai_models::ScannedModel>>>,
+    ai_install_rx: Option<Receiver<Result<ai_models::ModelManifest, String>>>,
+    ai_pending_installs: VecDeque<std::path::PathBuf>,
+    ai_catalog: Vec<ai_models::CatalogModel>,
+    ai_catalog_rx: Option<Receiver<Result<Vec<ai_models::CatalogModel>, String>>>,
+    ai_catalog_started: bool,
+    ai_catalog_error: String,
+    ai_scan_started: bool,
+    ai_selected_model: Option<String>,
+    ai_selected_preset: Option<String>,
+    ai_message: String,
 }
 
 #[derive(Clone, Copy)]
@@ -1029,6 +1080,65 @@ impl App {
         } else {
             self.reported_error_codes.remove(code);
         }
+    }
+
+    fn track_telemetry_counters(&mut self) {
+        let now = Instant::now();
+        let elapsed = now
+            .checked_duration_since(self.telemetry_tick_at)
+            .unwrap_or_default()
+            .min(Duration::from_secs(5));
+        self.telemetry_tick_at = now;
+        if self.cfg.running {
+            self.telemetry_mixer_seconds += elapsed.as_secs_f64();
+            let whole_seconds = self.telemetry_mixer_seconds.floor() as u64;
+            if whole_seconds > 0 {
+                self.telemetry_mixer_seconds -= whole_seconds as f64;
+                self.telemetry
+                    .record_counter("mixer_seconds", whole_seconds);
+            }
+        }
+
+        let Some(stats) = self.stats.as_ref() else {
+            return;
+        };
+        let year = chrono::Local::now().year();
+        let usage = stats.snapshot(year);
+        if year != self.telemetry_stats_year {
+            self.telemetry_stats_year = year;
+            self.telemetry_stats_sounds = usage.sound_playbacks;
+            self.telemetry_stats_voice_seconds = usage
+                .voices
+                .iter()
+                .map(|voice| voice.processed_seconds)
+                .sum();
+            self.telemetry_stats_voice_activations =
+                usage.voices.iter().map(|voice| voice.activations).sum();
+            return;
+        }
+
+        let sounds = usage.sound_playbacks;
+        let voice_seconds: u64 = usage
+            .voices
+            .iter()
+            .map(|voice| voice.processed_seconds)
+            .sum();
+        let voice_activations: u64 = usage.voices.iter().map(|voice| voice.activations).sum();
+        self.telemetry.record_counter(
+            "sounds_played",
+            sounds.saturating_sub(self.telemetry_stats_sounds),
+        );
+        self.telemetry.record_counter(
+            "voice_seconds",
+            voice_seconds.saturating_sub(self.telemetry_stats_voice_seconds),
+        );
+        self.telemetry.record_counter(
+            "voice_activations",
+            voice_activations.saturating_sub(self.telemetry_stats_voice_activations),
+        );
+        self.telemetry_stats_sounds = sounds;
+        self.telemetry_stats_voice_seconds = voice_seconds;
+        self.telemetry_stats_voice_activations = voice_activations;
     }
 
     fn ui_auth_gate(&mut self, ctx: &egui::Context) {
@@ -1174,6 +1284,7 @@ impl App {
         shared: Arc<Shared>,
         resume_running: bool,
     ) -> Self {
+        ctx.add_bytes_loader(Arc::new(net::HttpBytesLoader::default()));
         let mut app = Self::new_ui(cfg, tx, shared);
         app.auth = auth::AuthManager::new();
         app.resume_running = resume_running;
@@ -1208,6 +1319,21 @@ impl App {
         let telemetry_last_day = cfg.telemetry_last_day.clone();
         let shared_cfg = Arc::new(Mutex::new(cfg.clone()));
         let stats = shared.stats.clone();
+        let telemetry_stats_year = chrono::Local::now().year();
+        let telemetry_usage = stats
+            .as_ref()
+            .map(|recorder| recorder.snapshot(telemetry_stats_year))
+            .unwrap_or_default();
+        let telemetry_stats_voice_seconds = telemetry_usage
+            .voices
+            .iter()
+            .map(|voice| voice.processed_seconds)
+            .sum();
+        let telemetry_stats_voice_activations = telemetry_usage
+            .voices
+            .iter()
+            .map(|voice| voice.activations)
+            .sum();
         let season_clock = shared.season_clock.clone();
         Self {
             cfg,
@@ -1262,12 +1388,715 @@ impl App {
             star_check: github_star::StarChecker::new(),
             notifications: notifications::Center::new(&notification_read_ids),
             telemetry: telemetry::Reporter::new(&telemetry_last_day),
+            telemetry_tick_at: Instant::now(),
+            telemetry_mixer_seconds: 0.0,
+            telemetry_stats_year,
+            telemetry_stats_sounds: telemetry_usage.sound_playbacks,
+            telemetry_stats_voice_seconds,
+            telemetry_stats_voice_activations,
             reported_error_codes: HashSet::new(),
             auth: auth::AuthManager::empty_for_tests(),
             support_center: support::SupportCenter::default(),
             resume_running: false,
             authenticated: false,
+            ai_voice_tab: false,
+            ai_models: Vec::new(),
+            ai_scan_rx: None,
+            ai_install_rx: None,
+            ai_pending_installs: VecDeque::new(),
+            ai_catalog: Vec::new(),
+            ai_catalog_rx: None,
+            ai_catalog_started: false,
+            ai_catalog_error: String::new(),
+            ai_scan_started: false,
+            ai_selected_model: None,
+            ai_selected_preset: None,
+            ai_message: String::new(),
         }
+    }
+
+    fn start_ai_model_scan(&mut self) {
+        if self.ai_scan_rx.is_some() {
+            return;
+        }
+        let root = self.cfg.ai_models_path();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = std::fs::create_dir_all(&root);
+            let scanned = ai_models::scan_installed(&root);
+            let _ = tx.send(scanned);
+        });
+        self.ai_scan_rx = Some(rx);
+        self.ai_scan_started = true;
+    }
+
+    fn poll_ai_model_scan(&mut self, ctx: &egui::Context) {
+        let install_result =
+            self.ai_install_rx
+                .as_ref()
+                .and_then(|receiver| match receiver.try_recv() {
+                    Ok(result) => Some(result),
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {
+                        ctx.request_repaint_after(Duration::from_millis(150));
+                        None
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        Some(Err("Установка завершилась с ошибкой".into()))
+                    }
+                });
+        if let Some(result) = install_result {
+            self.ai_install_rx = None;
+            self.ai_message = match result {
+                Ok(model) => {
+                    self.telemetry.record_counter("ai_models_installed", 1);
+                    format!("Модель «{}» установлена и проверена", model.name)
+                }
+                Err(error) => error,
+            };
+            self.ai_scan_started = false;
+            self.start_ai_model_scan();
+        }
+        let Some(receiver) = self.ai_scan_rx.as_ref() else {
+            return;
+        };
+        match receiver.try_recv() {
+            Ok(models) => {
+                self.ai_models = models;
+                if self.ai_models.iter().any(|model| {
+                    model
+                        .manifest
+                        .as_ref()
+                        .is_some_and(|m| m.id == self.cfg.ai_voice_model)
+                }) {
+                    self.ai_selected_model = Some(self.cfg.ai_voice_model.clone());
+                } else if self.ai_voice_tab {
+                    self.cfg.ai_voice_enabled = false;
+                }
+                self.ai_scan_rx = None;
+                if self.ai_message.is_empty() {
+                    self.ai_message = "Проверка моделей завершена".into();
+                }
+                self.advance_ai_install_queue();
+                ctx.request_repaint();
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                ctx.request_repaint_after(Duration::from_millis(150))
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.ai_scan_rx = None;
+                self.ai_message = "Проверка моделей завершилась с ошибкой".into();
+                self.advance_ai_install_queue();
+            }
+        }
+    }
+
+    fn start_ai_model_install(&mut self, source: std::path::PathBuf) {
+        if self
+            .ai_pending_installs
+            .iter()
+            .any(|pending| pending == &source)
+        {
+            return;
+        }
+        self.ai_pending_installs.push_back(source);
+        self.ai_message = if self.ai_pending_installs.len() == 1 {
+            "Проверяем пакет и устанавливаем в фоне…".into()
+        } else {
+            format!("В очереди на установку: {}", self.ai_pending_installs.len())
+        };
+        self.advance_ai_install_queue();
+    }
+
+    fn start_ai_catalog_fetch(&mut self) {
+        if self.ai_catalog_rx.is_some() {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(ai_models::fetch_verified_catalog());
+        });
+        self.ai_catalog_rx = Some(rx);
+        self.ai_catalog_started = true;
+        self.ai_catalog_error.clear();
+    }
+
+    fn poll_ai_catalog(&mut self, ctx: &egui::Context) {
+        let Some(receiver) = self.ai_catalog_rx.as_ref() else {
+            return;
+        };
+        match receiver.try_recv() {
+            Ok(Ok(models)) => {
+                self.ai_catalog = models;
+                self.ai_catalog_rx = None;
+                self.ai_catalog_error.clear();
+                ctx.request_repaint();
+            }
+            Ok(Err(error)) => {
+                self.ai_catalog_rx = None;
+                self.ai_catalog_error = error;
+                ctx.request_repaint();
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                ctx.request_repaint_after(Duration::from_millis(150));
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.ai_catalog_rx = None;
+                self.ai_catalog_error = "Загрузка каталога завершилась с ошибкой".into();
+            }
+        }
+    }
+
+    fn advance_ai_install_queue(&mut self) {
+        if self.ai_install_rx.is_some() || self.ai_scan_rx.is_some() {
+            return;
+        }
+        let Some(source) = self.ai_pending_installs.pop_front() else {
+            return;
+        };
+        let root = self.cfg.ai_models_path();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let result = ai_models::install_model_dir(&source, &root);
+            let _ = tx.send(result);
+        });
+        self.ai_install_rx = Some(rx);
+        self.ai_message = if self.ai_pending_installs.is_empty() {
+            "Проверяем пакет и устанавливаем в фоне…".into()
+        } else {
+            format!(
+                "Устанавливаем пакет. В очереди ещё: {}",
+                self.ai_pending_installs.len()
+            )
+        };
+    }
+
+    fn ui_ai_models(&mut self, ui: &mut egui::Ui) {
+        if !self.ai_scan_started {
+            self.start_ai_model_scan();
+        }
+        if !self.ai_catalog_started {
+            self.start_ai_catalog_fetch();
+        }
+        let ai_busy = self.ai_scan_rx.is_some()
+            || self.ai_install_rx.is_some()
+            || !self.ai_pending_installs.is_empty();
+        card(ui, "Локальные ИИ-модели", |ui| {
+            ui.label(RichText::new("ИИ-обработка RVC выполняется локально. На Linux используется Vulkan, а если он недоступен — CPU. Задержка будет заметной и зависит от видеокарты, процессора и модели.").color(pal().dim));
+            ui.label(RichText::new("Модель и микрофонный звук остаются на этом компьютере. Перед установкой проверяются состав пакета, размер и SHA-256 файлов. Скрипты установки не запускаются.").small().color(pal().dim));
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Папка моделей").strong());
+                ui.monospace(self.cfg.ai_models_path().display().to_string());
+            });
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .add_enabled(!ai_busy, egui::Button::new("Изменить папку…"))
+                    .on_hover_text(
+                        "Выберите папку, где Voice Mixer будет хранить и искать ИИ-модели",
+                    )
+                    .clicked()
+                {
+                    if let Some(folder) = rfd::FileDialog::new()
+                        .set_title("Выберите папку для ИИ-моделей")
+                        .pick_folder()
+                    {
+                        self.cfg.ai_models_dir = folder.to_string_lossy().into_owned();
+                        self.ai_models.clear();
+                        self.ai_selected_model = None;
+                        self.ai_scan_started = false;
+                        self.ai_message = "Папка моделей изменена — проверяем содержимое".into();
+                        self.start_ai_model_scan();
+                    }
+                }
+                if ui
+                    .add_enabled(
+                        !ai_busy && !self.cfg.ai_models_dir.is_empty(),
+                        egui::Button::new("Сбросить путь"),
+                    )
+                    .clicked()
+                {
+                    self.cfg.ai_models_dir.clear();
+                    self.ai_models.clear();
+                    self.ai_selected_model = None;
+                    self.ai_scan_started = false;
+                    self.ai_message = "Возвращена стандартная папка моделей".into();
+                    self.start_ai_model_scan();
+                }
+            });
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("Каталог моделей на GitHub").clicked() {
+                    ui.ctx().open_url(egui::OpenUrl::new_tab(
+                        "https://github.com/Waywardfucker/voice_mixer/tree/main/models",
+                    ));
+                }
+                if ui.button("Открыть папку моделей").clicked() {
+                    let path = self.cfg.ai_models_path();
+                    let _ = std::fs::create_dir_all(&path);
+                    open_local_folder(&path);
+                }
+                if ui
+                    .add_enabled(!ai_busy, egui::Button::new("Выбрать папку модели…"))
+                    .clicked()
+                {
+                    if let Some(source) = rfd::FileDialog::new()
+                        .set_title("Выберите папку с совместимым RVC-пакетом")
+                        .pick_folder()
+                    {
+                        self.start_ai_model_install(source);
+                    }
+                }
+                if ui
+                    .add_enabled(!ai_busy, egui::Button::new("Проверить модели"))
+                    .clicked()
+                {
+                    self.ai_models.clear();
+                    self.ai_scan_started = false;
+                    self.ai_message.clear();
+                    self.start_ai_model_scan();
+                }
+            });
+            #[cfg(target_os = "linux")]
+            {
+                let supported = self.ai_models.iter().any(|model| {
+                    model.manifest.as_ref().is_some_and(|manifest| {
+                        manifest.id == self.cfg.ai_voice_model
+                            && manifest.engine == ai_models::ENGINE_MAOLAN_RVC
+                    })
+                });
+                ui.add_enabled(
+                    supported,
+                    egui::Checkbox::new(
+                        &mut self.cfg.ai_voice_enabled,
+                        "Включить ИИ-преобразование",
+                    ),
+                );
+                ui.label(
+                    RichText::new(self.shared.mic.ai_status())
+                        .small()
+                        .color(pal().accent_light),
+                );
+            }
+            #[cfg(not(target_os = "linux"))]
+            ui.label(
+                RichText::new(
+                    "Этот пакет модели пока подключается к Linux-движку RVC (Vulkan/CPU).",
+                )
+                .small()
+                .color(pal().dim),
+            );
+            if self.ai_scan_rx.is_some() || self.ai_install_rx.is_some() {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label("Проверяем файлы и SHA-256 в фоне…");
+                });
+            }
+            if !self.ai_message.is_empty() {
+                ui.label(
+                    RichText::new(&self.ai_message)
+                        .small()
+                        .color(pal().accent_light),
+                );
+            }
+        });
+
+        let catalog_models = self.ai_catalog.clone();
+        let catalog_loading = self.ai_catalog_rx.is_some();
+        let catalog_error = self.ai_catalog_error.clone();
+        card(
+            ui,
+            &format!(
+                "Верифицированные модели с GitHub · {}",
+                catalog_models.len()
+            ),
+            |ui| {
+                ui.label(RichText::new("Список автоматически синхронизируется с моделями из GitHub. Приложение показывает только проверенные опубликованные лицензии и SHA-256 файлов. Исходные .pth-файлы требуют ручной конвертации в пакет Voice Mixer.").small().color(pal().dim));
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .add_enabled(!catalog_loading, egui::Button::new("Обновить каталог"))
+                        .clicked()
+                    {
+                        self.start_ai_catalog_fetch();
+                    }
+                    ui.hyperlink_to("Открыть каталог на GitHub", ai_models::CATALOG_PAGE_URL);
+                });
+                if catalog_loading {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label("Получаем каталог с GitHub…");
+                    });
+                }
+                if !catalog_error.is_empty() {
+                    ui.label(
+                        RichText::new(format!(
+                            "{} · показан последний загруженный список",
+                            catalog_error
+                        ))
+                        .small()
+                        .color(Color32::from_rgb(238, 164, 94)),
+                    );
+                }
+                if !catalog_models.is_empty() {
+                    for model in &catalog_models {
+                        ui.separator();
+                        ui.label(
+                            RichText::new(&model.name)
+                                .strong()
+                                .color(pal().accent_light),
+                        );
+                        if !model.description.is_empty() {
+                            ui.label(RichText::new(&model.description).small().color(pal().dim));
+                        }
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label("Авторы и публикатор:");
+                            for (index, author) in model.authors.iter().enumerate() {
+                                if index > 0 {
+                                    ui.label(",");
+                                }
+                                if !author.profile_url.is_empty() {
+                                    let label = if author.tag.is_empty() {
+                                        author.name.clone()
+                                    } else {
+                                        author.tag.clone()
+                                    };
+                                    ui.hyperlink_to(label, &author.profile_url);
+                                } else {
+                                    ui.label(&author.name);
+                                }
+                            }
+                        });
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(format!("Лицензия: {}", model.license.spdx));
+                            ui.hyperlink_to("текст лицензии", &model.license.url);
+                            ui.label("·");
+                            ui.hyperlink_to("релиз", &model.source.release_url);
+                            ui.label("·");
+                            ui.hyperlink_to("репозиторий", &model.source.url);
+                        });
+                        let compatibility = if model.compatibility.voice_mixer == "native-package" {
+                            "Готовый пакет Voice Mixer"
+                        } else {
+                            "Нужна конвертация в .bpk"
+                        };
+                        ui.label(
+                            RichText::new(format!(
+                                "{} · {} · {}",
+                                model.format, model.source.tag, compatibility
+                            ))
+                            .small()
+                            .color(pal().dim),
+                        );
+                        ui.horizontal_wrapped(|ui| {
+                            for artifact in &model.artifacts {
+                                ui.hyperlink_to(
+                                    format!(
+                                        "{} · {:.1} МиБ",
+                                        artifact.name,
+                                        artifact.size as f64 / 1_048_576.0
+                                    ),
+                                    &artifact.url,
+                                );
+                            }
+                        });
+                        ui.label(
+                            RichText::new(format!(
+                                "Коммит релиза: {}",
+                                &model.source.commit[..model.source.commit.len().min(12)]
+                            ))
+                            .small()
+                            .color(pal().dim),
+                        );
+                    }
+                    ui.separator();
+                    ui.label(RichText::new("Проверка каталога подтверждает метаданные и целостность файлов, но не заменяет соблюдение лицензии и прав на исходный голос.").small().color(pal().dim));
+                } else if !catalog_loading && catalog_error.is_empty() {
+                    ui.label("В каталоге пока нет опубликованных моделей.");
+                }
+            },
+        );
+
+        let installed = self
+            .ai_models
+            .iter()
+            .filter(|model| model.manifest.is_some())
+            .count();
+        if self.ai_models.is_empty() {
+            card(ui, "Установленные модели", |ui| {
+                ui.label("Моделей пока нет. Скачайте пакет со страницы автора, затем выберите его папку через «Выбрать папку модели…». Можно также распаковать её в каталог моделей и нажать «Проверить модели».");
+                ui.label(
+                    RichText::new(format!("Папка: {}", self.cfg.ai_models_path().display()))
+                        .small()
+                        .color(pal().dim),
+                );
+            });
+        } else {
+            let model_rows = self
+                .ai_models
+                .iter()
+                .map(|model| {
+                    (
+                        model
+                            .directory
+                            .file_name()
+                            .and_then(|name| name.to_str())
+                            .unwrap_or("модель")
+                            .to_string(),
+                        model.manifest.as_ref().map(|manifest| manifest.id.clone()),
+                        model.manifest.as_ref().map(|manifest| {
+                            format!(
+                                "{} · v{} · {}",
+                                manifest.name, manifest.version, manifest.license
+                            )
+                        }),
+                        model.error.clone(),
+                    )
+                })
+                .collect::<Vec<_>>();
+            card(
+                ui,
+                &format!("Установленные модели · {installed} проверено"),
+                |ui| {
+                    for (directory, id, summary, error) in model_rows {
+                        ui.horizontal(|ui| {
+                            if let (Some(id), Some(summary)) = (id, summary) {
+                                let selected = self.ai_selected_model.as_deref() == Some(&id);
+                                if ui.selectable_label(selected, summary).clicked() {
+                                    self.ai_selected_model = Some(id.clone());
+                                    self.cfg.ai_voice_model = id.clone();
+                                    self.cfg.ai_voice_enabled = false;
+                                    let preset = self
+                                        .cfg
+                                        .ai_model_presets
+                                        .iter()
+                                        .find(|preset| preset.model_id == id)
+                                        .map(|preset| preset.id.clone())
+                                        .unwrap_or_else(|| format!("ai-{id}-1"));
+                                    if !self.cfg.ai_model_presets.iter().any(|p| p.id == preset) {
+                                        self.cfg.ai_model_presets.push(ai_models::ModelPreset {
+                                            id: preset.clone(),
+                                            model_id: id,
+                                            name: "По умолчанию".into(),
+                                            ..Default::default()
+                                        });
+                                    }
+                                    self.ai_selected_preset = Some(preset.clone());
+                                    self.cfg.ai_voice_preset = preset;
+                                }
+                            } else {
+                                ui.colored_label(
+                                    RED,
+                                    format!(
+                                        "{directory}: {}",
+                                        error.unwrap_or_else(|| "пакет не прошёл проверку".into())
+                                    ),
+                                );
+                            }
+                        });
+                    }
+                },
+            );
+        }
+
+        if self.ai_selected_model.is_none() {
+            self.ai_selected_model = self.ai_models.iter().find_map(|model| {
+                model
+                    .manifest
+                    .as_ref()
+                    .filter(|manifest| manifest.id == self.cfg.ai_voice_model)
+                    .map(|manifest| manifest.id.clone())
+            });
+        }
+        let selected_model = self.ai_selected_model.clone().and_then(|id| {
+            self.ai_models.iter().find_map(|model| {
+                model
+                    .manifest
+                    .as_ref()
+                    .filter(|manifest| manifest.id == id)
+                    .cloned()
+            })
+        });
+        if let Some(model) = selected_model {
+            if !self
+                .cfg
+                .ai_model_presets
+                .iter()
+                .any(|preset| preset.model_id == model.id)
+            {
+                let id = format!("ai-{}-1", model.id);
+                self.cfg.ai_model_presets.push(ai_models::ModelPreset {
+                    id: id.clone(),
+                    model_id: model.id.clone(),
+                    name: "По умолчанию".into(),
+                    ..Default::default()
+                });
+                self.ai_selected_preset = Some(id.clone());
+                self.cfg.ai_voice_preset = id;
+                self.cfg.ai_voice_model = model.id.clone();
+            }
+            ui.label(
+                RichText::new(format!("Источник: {}", model.source))
+                    .small()
+                    .color(pal().dim),
+            );
+            let preset_ids = self
+                .cfg
+                .ai_model_presets
+                .iter()
+                .filter(|preset| preset.model_id == model.id)
+                .map(|preset| (preset.id.clone(), preset.name.clone()))
+                .collect::<Vec<_>>();
+            if self
+                .ai_selected_preset
+                .as_ref()
+                .is_none_or(|id| !preset_ids.iter().any(|(candidate, _)| candidate == id))
+            {
+                self.ai_selected_preset = preset_ids.first().map(|(id, _)| id.clone());
+            }
+            if let Some(id) = self.ai_selected_preset.clone() {
+                self.cfg.ai_voice_model = model.id.clone();
+                self.cfg.ai_voice_preset = id;
+            }
+            card(
+                ui,
+                "Настройки и пресеты модели",
+                |ui| {
+                    if preset_ids.is_empty() {
+                        ui.label("У этой модели пока нет пресетов.");
+                    } else {
+                        let mut selected = self.ai_selected_preset.clone().unwrap_or_default();
+                        egui::ComboBox::from_id_salt(("ai_model_preset", &model.id))
+                            .selected_text(
+                                preset_ids
+                                    .iter()
+                                    .find(|(id, _)| *id == selected)
+                                    .map(|(_, name)| name.as_str())
+                                    .unwrap_or("Выберите пресет"),
+                            )
+                            .show_ui(ui, |ui| {
+                                for (id, name) in &preset_ids {
+                                    ui.selectable_value(&mut selected, id.clone(), name);
+                                }
+                            });
+                        if selected != self.ai_selected_preset.clone().unwrap_or_default() {
+                            self.ai_selected_preset = Some(selected);
+                            self.cfg.ai_voice_preset =
+                                self.ai_selected_preset.clone().unwrap_or_default();
+                        }
+                        if let Some(index) = self.cfg.ai_model_presets.iter().position(|preset| {
+                            preset.id == self.ai_selected_preset.as_deref().unwrap_or("")
+                        }) {
+                            ui.horizontal(|ui| {
+                                ui.label("Название");
+                                ui.text_edit_singleline(&mut self.cfg.ai_model_presets[index].name);
+                            });
+                            let settings = &mut self.cfg.ai_model_presets[index].settings;
+                            slider_row(
+                                ui,
+                                "Сдвиг высоты",
+                                &mut settings.pitch_shift,
+                                -12.0..=12.0,
+                                " полутона",
+                                1.0,
+                            );
+                            pct_row(
+                                ui,
+                                "Выравнивание громкости с микрофоном",
+                                &mut settings.rms_mix_rate,
+                                0.0..=1.0,
+                            );
+                            ui.horizontal(|ui| {
+                                ui.label("ID говорящего");
+                                ui.add(
+                                    egui::DragValue::new(&mut settings.speaker_id).range(0..=255),
+                                );
+                            });
+                            ui.label(RichText::new("Оставьте 0 для обычной одно-голосой модели. На много-голосых RVC моделях выберите нужный ID.").small().color(pal().dim));
+                            ui.label(RichText::new("Параметры применяются к следующему аудиоблоку. Выбор другой модели перезагружает её на движке Vulkan или CPU.").small().color(pal().dim));
+                        }
+                    }
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.button("Новый пресет").clicked() {
+                            let mut number = 1;
+                            let id = loop {
+                                let candidate = format!("ai-{}-{number}", model.id);
+                                if !self
+                                    .cfg
+                                    .ai_model_presets
+                                    .iter()
+                                    .any(|preset| preset.id == candidate)
+                                {
+                                    break candidate;
+                                }
+                                number += 1;
+                            };
+                            self.cfg.ai_model_presets.push(ai_models::ModelPreset {
+                                id: id.clone(),
+                                model_id: model.id.clone(),
+                                name: format!("Пресет {number}"),
+                                ..Default::default()
+                            });
+                            self.ai_selected_preset = Some(id.clone());
+                            self.cfg.ai_voice_model = model.id.clone();
+                            self.cfg.ai_voice_preset = id;
+                        }
+                        if !preset_ids.is_empty() && ui.button("Дублировать").clicked() {
+                            if let Some(current) = self
+                                .cfg
+                                .ai_model_presets
+                                .iter()
+                                .find(|preset| {
+                                    preset.id == self.ai_selected_preset.as_deref().unwrap_or("")
+                                })
+                                .cloned()
+                            {
+                                let mut number = 1;
+                                let id = loop {
+                                    let candidate = format!("ai-{}-{number}", model.id);
+                                    if !self
+                                        .cfg
+                                        .ai_model_presets
+                                        .iter()
+                                        .any(|preset| preset.id == candidate)
+                                    {
+                                        break candidate;
+                                    }
+                                    number += 1;
+                                };
+                                let mut copy = current;
+                                copy.id = id.clone();
+                                copy.name = format!("{} (копия)", copy.name);
+                                self.cfg.ai_model_presets.push(copy);
+                                self.ai_selected_preset = Some(id.clone());
+                                self.cfg.ai_voice_model = model.id.clone();
+                                self.cfg.ai_voice_preset = id;
+                            }
+                        }
+                        if !preset_ids.is_empty() && ui.button("Удалить пресет").clicked()
+                        {
+                            if let Some(id) = &self.ai_selected_preset {
+                                self.cfg.ai_model_presets.retain(|preset| preset.id != *id);
+                                self.ai_selected_preset = None;
+                            }
+                        }
+                    });
+                },
+            );
+        }
+
+        card(ui, "Ручная установка", |ui| {
+            ui.label("Linux-пакет RVC содержит model.json, generator.bpk, generator.json, hubert_v2.bpk и rmvpe.bpk. Укажите их точный размер и SHA-256 в model.json. Выберите папку пакета через «Выбрать папку модели…». Приложение перепроверит файлы и установит пакет без запуска скриптов.");
+            ui.hyperlink_to(
+                "Открыть папку моделей",
+                format!(
+                    "file:///{}",
+                    self.cfg
+                        .ai_models_path()
+                        .display()
+                        .to_string()
+                        .replace('\\', "/")
+                ),
+            );
+            ui.label(RichText::new("На Linux зависимости HuBERT и RMVPE должны входить в пакет модели. Первая загрузка RVC-модели может занять несколько секунд. При отставании обработки приложение сохраняет увеличенную задержку и отбрасывает самые старые блоки, чтобы не смешивать сухой микрофон с ИИ-голосом.").small().color(pal().dim));
+        });
     }
 
     /// Перерегистрировать глобальные горячие клавиши по текущему конфигу.
@@ -2061,6 +2890,7 @@ impl App {
                             let path = f.to_string_lossy().to_string();
                             if add_sound(&mut self.cfg, &path) {
                                 shared.pad.preload(&path);
+                                self.telemetry.record_counter("soundpad_clips_added", 1);
                             }
                         }
                     }
@@ -3050,7 +3880,8 @@ impl App {
                         ui.horizontal_wrapped(|ui| {
                             if let Some(Some(tex)) = self.tex_platforms.get(i) {
                                 let size = tex.size_vec2();
-                                let width = (116.0 * size.x / size.y).min(ui.available_width());
+                                let scale = platform.qr_size / size.x.max(size.y);
+                                let width = (size.x * scale).min(ui.available_width());
                                 if clickable_image(
                                     ui,
                                     egui::Image::from_texture((tex.id(), size)).fit_to_exact_size(
@@ -3102,6 +3933,7 @@ impl App {
         c.builtin = false;
         self.cfg.voices.push(c);
         self.cfg.voice_active = id;
+        self.telemetry.record_counter("voice_presets_created", 1);
     }
 
     /// Вернуть значения голоса к стандартным (для пользовательского пресета: к голосу-шаблону или к нейтральным).
@@ -3125,6 +3957,15 @@ impl App {
 
     /// Вкладка «Голоса»: пресеты смены голоса и их настройки.
     fn ui_voices(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut self.ai_voice_tab, false, "Обычные голоса");
+            ui.selectable_value(&mut self.ai_voice_tab, true, "ИИ-модели");
+        });
+        ui.separator();
+        if self.ai_voice_tab {
+            self.ui_ai_models(ui);
+            return;
+        }
         // ── включение и выбор ──
         card(ui, "Смена голоса", |ui| {
             visible_checkbox(ui, &mut self.cfg.voice_enabled, "Включить смену голоса");
@@ -3644,6 +4485,7 @@ impl App {
                 if ui.button("Сохранить как профиль").clicked() {
                     match self.cfg.save_profile(&self.profile_name) {
                         Ok(()) => {
+                            self.telemetry.record_counter("profiles_saved", 1);
                             self.io_msg =
                                 format!("Профиль «{}» сохранён", self.profile_name.trim());
                             self.profiles = Config::list_profiles();
@@ -3929,7 +4771,11 @@ impl eframe::App for App {
             }
         }
 
+        self.poll_ai_model_scan(ctx);
+        self.poll_ai_catalog(ctx);
+
         if let Some(token) = self.auth.token() {
+            self.track_telemetry_counters();
             if let Some(day) = self
                 .telemetry
                 .send_if_due(self.cfg.telemetry_enabled, &token)
@@ -3985,14 +4831,31 @@ impl eframe::App for App {
         }
         self.handle_capture(ctx);
 
-        // файлы, перетащенные в окно, добавляются в Soundpad
+        // Папки моделей, перетащенные в окно, ставятся в очередь на проверку и установку.
+        // Остальные поддерживаемые аудиофайлы по-прежнему добавляются в Soundpad.
         let dropped = ctx.input(|i| i.raw.dropped_files.clone());
         for f in dropped {
             if let Some(p) = f.path {
+                let model_dirs = ai_models::discover_model_dirs(&p);
+                if !model_dirs.is_empty() {
+                    for directory in model_dirs {
+                        self.start_ai_model_install(directory);
+                    }
+                    self.tab = Tab::Voices;
+                    self.ai_voice_tab = true;
+                    continue;
+                }
                 let path = p.to_string_lossy().to_string();
                 if add_sound(&mut self.cfg, &path) {
                     self.shared.pad.preload(&path);
+                    self.telemetry.record_counter("soundpad_clips_added", 1);
                     self.tab = Tab::Pad;
+                } else if p.is_dir() {
+                    self.ai_message =
+                        "В перетащенной папке не найден model.json. Распакуйте пакет модели и повторите."
+                            .into();
+                    self.tab = Tab::Voices;
+                    self.ai_voice_tab = true;
                 }
             }
         }
@@ -4075,27 +4938,29 @@ impl eframe::App for App {
                 )
                 .show(ctx, |ui| {
                     self.ui_window_titlebar(ui);
-                    egui::ScrollArea::vertical().show(ui, |ui| {
-                        let inset = ((ui.available_width() - 1780.0) * 0.5).max(0.0);
-                        egui::Frame::none()
-                            .inner_margin(egui::Margin {
-                                left: inset,
-                                right: inset,
-                                top: 0.0,
-                                bottom: 0.0,
-                            })
-                            .show(ui, |ui| {
-                                if sidebar {
-                                    self.ui_header(ui, false);
-                                    if cfg!(windows) {
-                                        self.ui_update_banner(ui);
+                    egui::ScrollArea::vertical()
+                        .id_salt("main_content_scroll")
+                        .show(ui, |ui| {
+                            let inset = ((ui.available_width() - 1780.0) * 0.5).max(0.0);
+                            egui::Frame::none()
+                                .inner_margin(egui::Margin {
+                                    left: inset,
+                                    right: inset,
+                                    top: 0.0,
+                                    bottom: 0.0,
+                                })
+                                .show(ui, |ui| {
+                                    if sidebar {
+                                        self.ui_header(ui, false);
+                                        if cfg!(windows) {
+                                            self.ui_update_banner(ui);
+                                        }
+                                        self.ui_page(ui);
+                                    } else {
+                                        self.ui(ui);
                                     }
-                                    self.ui_page(ui);
-                                } else {
-                                    self.ui(ui);
-                                }
-                            });
-                    });
+                                });
+                        });
                 });
             self.paint_window_motion(ctx);
             if custom_titlebar_enabled(self.cfg.native_window_frame) {
@@ -4136,6 +5001,28 @@ impl eframe::App for App {
             }
             if self.cfg.binds != self.cfg_prev.binds {
                 self.telemetry.record_feature("hotkeys");
+                let before = self
+                    .cfg_prev
+                    .binds
+                    .iter()
+                    .filter(|bind| !bind.key.trim().is_empty())
+                    .count();
+                let after = self
+                    .cfg
+                    .binds
+                    .iter()
+                    .filter(|bind| !bind.key.trim().is_empty())
+                    .count();
+                if after > before {
+                    self.telemetry
+                        .record_counter("hotkey_bindings_set", (after - before) as u64);
+                }
+            }
+            if self.cfg.ai_model_presets.len() > self.cfg_prev.ai_model_presets.len() {
+                self.telemetry.record_counter(
+                    "ai_presets_created",
+                    (self.cfg.ai_model_presets.len() - self.cfg_prev.ai_model_presets.len()) as u64,
+                );
             }
             if self.cfg.monitor_on != self.cfg_prev.monitor_on {
                 self.telemetry.record_feature("monitoring");
@@ -4149,10 +5036,12 @@ impl eframe::App for App {
             let _ = self.tx.send(self.cfg.clone());
             *self.shared_cfg.lock().unwrap() = self.cfg.clone();
             if self.cfg.theme != self.cfg_prev.theme {
+                self.telemetry.record_counter("theme_switches", 1);
                 set_theme(&self.cfg.theme);
                 apply_style(ctx);
             }
             if self.cfg.interface_font != self.cfg_prev.interface_font {
+                self.telemetry.record_counter("font_switches", 1);
                 fonts::apply(ctx, &self.cfg.interface_font);
             }
             if self.cfg.native_window_frame != self.cfg_prev.native_window_frame {
@@ -5004,6 +5893,7 @@ fn apply_style(ctx: &egui::Context) {
     ctx.set_visuals(v);
     ctx.style_mut(|s| {
         s.animation_time = 0.18;
+        s.spacing.scroll = egui::style::ScrollStyle::solid();
         s.spacing.item_spacing = vec2(12.0, 10.0);
         s.spacing.slider_width = 136.0;
         s.spacing.slider_rail_height = 6.0;
@@ -5510,7 +6400,7 @@ fn migrate_autostart() -> std::io::Result<()> {
         remove_legacy_autostart(&exe)?;
     }
     let shortcut = start_menu::startup_path()?;
-    if start_menu::startup_owned(&shortcut, &exe)? {
+    if start_menu::startup_belongs(&shortcut)? {
         start_menu::save_startup(&shortcut, &exe)?;
     }
     Ok(())
@@ -5547,7 +6437,7 @@ fn set_autostart(on: bool) -> std::io::Result<()> {
         remove_legacy_autostart(&exe)?;
     } else {
         remove_legacy_autostart(&exe)?;
-        if start_menu::startup_owned(&shortcut, &exe)? {
+        if start_menu::startup_belongs(&shortcut)? {
             std::fs::remove_file(shortcut)?;
         }
     }

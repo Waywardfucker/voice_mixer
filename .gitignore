@@ -6,6 +6,8 @@
 *.rar
 *.zip
 *.pdb
+__pycache__/
+*.py[cod]
 
 # Локальные планы
 /.superpowers/

@@ -45,7 +45,7 @@ pub(crate) fn launch_hidden() -> bool {
 fn ensure_shortcut(app_id: &[u16]) -> io::Result<()> {
     let exe = std::env::current_exe()?;
     let shortcut = known_folder(&FOLDERID_PROGRAMS)?.join(format!("{APP_NAME}.lnk"));
-    save_shortcut(&shortcut, &exe, app_id, SW_SHOWNORMAL)
+    save_shortcut(&shortcut, &exe, app_id, "", SW_SHOWNORMAL)
 }
 
 pub(crate) fn startup_path() -> io::Result<PathBuf> {
@@ -76,17 +76,44 @@ pub(crate) fn startup_owned(shortcut: &Path, exe: &Path) -> io::Result<bool> {
     Ok(has_app_id && resolves_to)
 }
 
+/// Whether the shortcut belongs to Voice Mixer, even if its executable moved.
+pub(crate) fn startup_belongs(shortcut: &Path) -> io::Result<bool> {
+    let _apartment = Apartment::enter()?;
+    if !shortcut.try_exists()? {
+        return Ok(false);
+    }
+    let link = Com::<ShellLinkVtable>::shell_link()?;
+    let persist = link.query::<PersistFileVtable>(&IID_PERSIST_FILE)?;
+    let path = wide(shortcut.as_os_str());
+    check(unsafe { (persist.vtable().load)(persist.ptr.as_ptr(), path.as_ptr(), 0) })?;
+    Ok(link
+        .query::<PropertyStoreVtable>(&IID_PROPERTY_STORE)?
+        .has_app_id(&wide(OsStr::new(APP_ID))))
+}
+
 pub(crate) fn save_startup(shortcut: &Path, exe: &Path) -> io::Result<()> {
-    if shortcut.try_exists()? && !startup_owned(shortcut, exe)? {
+    if shortcut.try_exists()? && !startup_belongs(shortcut)? {
         return Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
             "ярлык занят другой установкой",
         ));
     }
-    save_shortcut(shortcut, exe, &wide(OsStr::new(APP_ID)), SW_SHOWMINNOACTIVE)
+    save_shortcut(
+        shortcut,
+        exe,
+        &wide(OsStr::new(APP_ID)),
+        "--minimized",
+        SW_SHOWMINNOACTIVE,
+    )
 }
 
-fn save_shortcut(shortcut: &Path, exe: &Path, app_id: &[u16], show_cmd: i32) -> io::Result<()> {
+fn save_shortcut(
+    shortcut: &Path,
+    exe: &Path,
+    app_id: &[u16],
+    arguments: &str,
+    show_cmd: i32,
+) -> io::Result<()> {
     let exe_dir = exe
         .parent()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "no executable directory"))?;
@@ -99,7 +126,7 @@ fn save_shortcut(shortcut: &Path, exe: &Path, app_id: &[u16], show_cmd: i32) -> 
             .parent()
             .ok_or_else(|| io::Error::other("no shortcut directory"))?,
     )?;
-    let args = wide(OsStr::new(""));
+    let args = wide(OsStr::new(arguments));
     let shortcut_path = wide(shortcut.as_os_str());
 
     // Don't rewrite an unchanged shortcut on every launch. Loading in read
@@ -165,7 +192,7 @@ fn save_shortcut(shortcut: &Path, exe: &Path, app_id: &[u16], show_cmd: i32) -> 
 
 #[cfg(test)]
 #[test]
-fn startup_link_uses_the_application_without_arguments() -> io::Result<()> {
+fn startup_link_uses_minimized_argument() -> io::Result<()> {
     let dir = std::env::temp_dir().join(format!("voice-mixer-link-test-{}", std::process::id()));
     std::fs::create_dir(&dir)?;
     let shortcut = dir.join("Voice Mixer.lnk");
@@ -182,7 +209,7 @@ fn startup_link_uses_the_application_without_arguments() -> io::Result<()> {
         assert!(link.matches_shortcut(
             &wide(exe.as_os_str()),
             &wide(working_dir.as_os_str()),
-            &wide(OsStr::new("")),
+            &wide(OsStr::new("--minimized")),
             SW_SHOWMINNOACTIVE,
         ));
         assert!(!link.matches_shortcut(

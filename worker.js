@@ -12,6 +12,12 @@ const ERROR_CODES = new Set([
   "audio_input_unavailable", "audio_output_unavailable", "pipewire_unavailable",
   "sound_decode_failed", "update_failed", "notification_feed_failed",
 ]);
+const COUNTER_NAMES = new Set([
+  "mixer_seconds", "sounds_played", "voice_seconds", "voice_activations",
+  "profiles_saved", "voice_presets_created", "soundpad_clips_added",
+  "hotkey_bindings_set", "theme_switches", "font_switches",
+  "ai_models_installed", "ai_presets_created",
+]);
 
 function json(data, status = 200, extra = {}) {
   return new Response(JSON.stringify(data), {
@@ -31,11 +37,664 @@ function privateJson(data, status = 200, extra = {}) {
   return json(data, status, { "cache-control": "no-store", ...extra });
 }
 
+async function fetchWithTimeout(url, init = {}, timeoutMs = 8000) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...init, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function resilientFetch(url, init = {}, attempts = 2, timeoutMs = 8000) {
+  let lastError = null;
+  for (let attempt = 0; attempt < attempts; attempt += 1) {
+    try {
+      const response = await fetchWithTimeout(url, init, timeoutMs);
+      if (response.status >= 500 && attempt + 1 < attempts) {
+        await response.body?.cancel?.().catch(() => {});
+        await new Promise((resolve) => setTimeout(resolve, 250 * (attempt + 1)));
+        continue;
+      }
+      return response;
+    } catch (error) {
+      lastError = error;
+      if (attempt + 1 < attempts) {
+        await new Promise((resolve) => setTimeout(resolve, 250 * (attempt + 1)));
+      }
+    }
+  }
+  throw lastError || new Error("upstream_unavailable");
+}
+
 function adminAuthorized(request, env) {
   const expected = env.ADMIN_API_TOKEN;
   const supplied = request.headers.get("authorization") || "";
   return typeof expected === "string" && expected.length >= 32 &&
     supplied === `Bearer ${expected}`;
+}
+
+const ADMIN_PERMISSIONS = Object.freeze([
+  "overview.read", "users.manage", "errors.manage", "posts.manage",
+  "tickets.manage", "accounts.manage", "roles.manage",
+]);
+const ADMIN_PERMISSION_SET = new Set(ADMIN_PERMISSIONS);
+const ADMIN_ROLE_KEY_RE = /^[a-z][a-z0-9_-]{1,31}$/;
+const DEFAULT_ADMIN_ROLES = Object.freeze({
+  owner: {
+    name: "Владелец",
+    description: "Полный доступ, роли, команда и безопасность",
+    permissions: [...ADMIN_PERMISSIONS],
+  },
+  admin: {
+    name: "Администратор",
+    description: "Пользователи, ошибки, объявления и обращения",
+    permissions: ["overview.read", "users.manage", "errors.manage", "posts.manage", "tickets.manage"],
+  },
+  editor: {
+    name: "Редактор",
+    description: "Объявления, медиа и порядок ленты",
+    permissions: ["overview.read", "posts.manage"],
+  },
+  support: {
+    name: "Поддержка",
+    description: "Обращения пользователей и вложения",
+    permissions: ["overview.read", "tickets.manage"],
+  },
+  viewer: {
+    name: "Наблюдатель",
+    description: "Просмотр обзора без изменений",
+    permissions: ["overview.read"],
+  },
+});
+const ADMIN_PASSWORD_MIN = 12;
+const ADMIN_PBKDF2_ITERATIONS = 210000;
+const ADMIN_USERNAME_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]{2,39}$/;
+
+function base32Encode(bytes) {
+  const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+  let bits = "";
+  for (const byte of bytes) bits += byte.toString(2).padStart(8, "0");
+  let output = "";
+  for (let offset = 0; offset < bits.length; offset += 5) {
+    const chunk = bits.slice(offset, offset + 5).padEnd(5, "0");
+    output += alphabet[parseInt(chunk, 2)];
+  }
+  return output;
+}
+
+function base32Decode(source) {
+  const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+  let bits = "";
+  for (const char of source.toUpperCase().replace(/=+$/g, "").replace(/\s/g, "")) {
+    const value = alphabet.indexOf(char);
+    if (value < 0) throw new Error("invalid_base32");
+    bits += value.toString(2).padStart(5, "0");
+  }
+  const bytes = [];
+  for (let offset = 0; offset + 8 <= bits.length; offset += 8) {
+    bytes.push(parseInt(bits.slice(offset, offset + 8), 2));
+  }
+  return Uint8Array.from(bytes);
+}
+
+function timingSafeStringEqual(left, right) {
+  if (typeof left !== "string" || typeof right !== "string" || left.length !== right.length) return false;
+  let difference = 0;
+  for (let index = 0; index < left.length; index += 1) {
+    difference |= left.charCodeAt(index) ^ right.charCodeAt(index);
+  }
+  return difference === 0;
+}
+
+function normalizeAdminUsername(value) {
+  return typeof value === "string" ? value.trim().toLowerCase() : "";
+}
+
+function validAdminUsername(value) {
+  return ADMIN_USERNAME_RE.test(value);
+}
+
+function validAdminPassword(value) {
+  return typeof value === "string" && value.length >= ADMIN_PASSWORD_MIN && value.length <= 256;
+}
+
+function normalizeAdminRoleKey(value) {
+  return typeof value === "string" ? value.trim().toLowerCase() : "";
+}
+
+function validAdminRoleKey(value) {
+  return ADMIN_ROLE_KEY_RE.test(value);
+}
+
+function normalizeAdminPermissions(value) {
+  if (!Array.isArray(value) || value.length > ADMIN_PERMISSIONS.length) return null;
+  const result = [];
+  for (const permission of value) {
+    if (typeof permission !== "string" || !ADMIN_PERMISSION_SET.has(permission)) return null;
+    if (!result.includes(permission)) result.push(permission);
+  }
+  return result;
+}
+
+function parseAdminPermissions(value) {
+  try {
+    const parsed = JSON.parse(value || "[]");
+    return normalizeAdminPermissions(parsed) || [];
+  } catch { return []; }
+}
+
+function publicAdminRole(row) {
+  return {
+    key: row.key,
+    name: row.name,
+    description: row.description || "",
+    permissions: parseAdminPermissions(row.permissions),
+    builtin: Boolean(row.builtin),
+    sortOrder: Number(row.sort_order || 0),
+    accountCount: Number(row.account_count || 0),
+    updatedAt: Number(row.updated_at || 0),
+  };
+}
+
+async function getAdminRole(env, key) {
+  return env.DB.prepare(
+    `SELECT r.*, (SELECT COUNT(*) FROM admin_accounts a WHERE a.role = r.key) AS account_count
+     FROM admin_roles r WHERE r.key = ?`,
+  ).bind(key).first();
+}
+
+async function listAdminRoles(env) {
+  const result = await env.DB.prepare(
+    `SELECT r.*, (SELECT COUNT(*) FROM admin_accounts a WHERE a.role = r.key) AS account_count
+     FROM admin_roles r ORDER BY r.sort_order, r.builtin DESC, r.name COLLATE NOCASE`,
+  ).all();
+  return (result.results || []).map(publicAdminRole);
+}
+
+function publicAdminAccount(row) {
+  return {
+    id: Number(row.id),
+    username: row.username,
+    displayName: row.display_name || row.username,
+    role: row.role,
+    active: Boolean(row.active),
+    hasTotp: Boolean(row.totp_secret),
+    createdAt: Number(row.created_at),
+    updatedAt: Number(row.updated_at),
+    lastLoginAt: row.last_login_at ? Number(row.last_login_at) : null,
+    sessionVersion: Number(row.session_version || 1),
+  };
+}
+
+async function hashAdminPassword(password, salt, iterations = ADMIN_PBKDF2_ITERATIONS) {
+  const material = await crypto.subtle.importKey(
+    "raw", new TextEncoder().encode(password), "PBKDF2", false, ["deriveBits"],
+  );
+  const bits = await crypto.subtle.deriveBits(
+    { name: "PBKDF2", salt, iterations, hash: "SHA-256" }, material, 256,
+  );
+  return base64url(new Uint8Array(bits));
+}
+
+async function verifyAdminPassword(password, row) {
+  try {
+    const salt = decodeBase64url(row.password_salt);
+    const iterations = Number(row.password_iterations) || ADMIN_PBKDF2_ITERATIONS;
+    const digest = await hashAdminPassword(password, salt, iterations);
+    return timingSafeStringEqual(digest, row.password_hash);
+  } catch { return false; }
+}
+
+async function totpCodeAt(secret, counter) {
+  const key = await crypto.subtle.importKey(
+    "raw", base32Decode(secret), { name: "HMAC", hash: "SHA-1" }, false, ["sign"],
+  );
+  const message = new Uint8Array(8);
+  new DataView(message.buffer).setBigUint64(0, BigInt(counter), false);
+  const digest = new Uint8Array(await crypto.subtle.sign("HMAC", key, message));
+  const offset = digest[digest.length - 1] & 0x0f;
+  const binary = ((digest[offset] & 0x7f) << 24) |
+    ((digest[offset + 1] & 0xff) << 16) |
+    ((digest[offset + 2] & 0xff) << 8) |
+    (digest[offset + 3] & 0xff);
+  return String(binary % 1_000_000).padStart(6, "0");
+}
+
+async function verifyAdminTotp(secret, supplied, now = Date.now()) {
+  if (typeof supplied !== "string" || !/^\d{6}$/.test(supplied) || !secret) return false;
+  const counter = Math.floor(now / 30_000);
+  try {
+    for (const drift of [-1, 0, 1]) {
+      if (timingSafeStringEqual(await totpCodeAt(secret, counter + drift), supplied)) return true;
+    }
+  } catch { return false; }
+  return false;
+}
+
+function totpUri(username, secret) {
+  const issuer = encodeURIComponent("Voice Mixer");
+  const label = encodeURIComponent(`Voice Mixer Admin (${username})`);
+  return `otpauth://totp/${label}?secret=${secret}&issuer=${issuer}&algorithm=SHA1&digits=6&period=30`;
+}
+
+async function adminTotpKey(env) {
+  const secret = env.ADMIN_ENCRYPTION_KEY || env.ADMIN_API_TOKEN;
+  if (typeof secret !== "string" || secret.length < 32) throw new Error("admin_encryption_not_configured");
+  const digest = await crypto.subtle.digest(
+    "SHA-256", new TextEncoder().encode(`voice-mixer-admin-totp:${secret}`),
+  );
+  return crypto.subtle.importKey("raw", digest, { name: "AES-GCM" }, false, ["encrypt", "decrypt"]);
+}
+
+async function encryptAdminTotp(secret, env) {
+  const key = await adminTotpKey(env);
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const encrypted = await crypto.subtle.encrypt(
+    { name: "AES-GCM", iv }, key, new TextEncoder().encode(secret),
+  );
+  return `v1.${base64url(iv)}.${base64url(new Uint8Array(encrypted))}`;
+}
+
+async function decryptAdminTotp(value, env) {
+  const [version, iv, encrypted] = String(value || "").split(".");
+  if (version !== "v1" || !iv || !encrypted) throw new Error("invalid_totp_secret");
+  const key = await adminTotpKey(env);
+  const plain = await crypto.subtle.decrypt(
+    { name: "AES-GCM", iv: decodeBase64url(iv) }, key, decodeBase64url(encrypted),
+  );
+  return new TextDecoder().decode(plain);
+}
+
+function generatedTotpSecret() {
+  return base32Encode(crypto.getRandomValues(new Uint8Array(20)));
+}
+
+async function getAdminAccountById(env, id) {
+  if (!Number.isSafeInteger(id) || id < 1) return null;
+  return env.DB.prepare("SELECT * FROM admin_accounts WHERE id = ?").bind(id).first();
+}
+
+async function getAdminAccountByUsername(env, username) {
+  return env.DB.prepare("SELECT * FROM admin_accounts WHERE username = ?").bind(username).first();
+}
+
+function adminActorId(request) {
+  const header = request.headers.get("x-admin-actor-id") || "";
+  return /^\d+$/.test(header) ? Number(header) : 0;
+}
+
+async function activeAdminActor(request, env) {
+  const actor = await getAdminAccountById(env, adminActorId(request));
+  return actor && actor.active ? actor : null;
+}
+
+async function adminPermissionsForAccount(env, account) {
+  if (!account) return [];
+  if (account.role === "owner") return [...ADMIN_PERMISSIONS];
+  const role = await getAdminRole(env, account.role);
+  return role ? parseAdminPermissions(role.permissions) : [];
+}
+
+async function adminPrincipal(request, env) {
+  const id = adminActorId(request);
+  if (!id) return { actor: null, permissions: [...ADMIN_PERMISSIONS], legacyToken: true };
+  const actor = await activeAdminActor(request, env);
+  if (!actor) return null;
+  return {
+    actor,
+    permissions: await adminPermissionsForAccount(env, actor),
+    legacyToken: false,
+  };
+}
+
+async function adminHasPermission(request, env, permission) {
+  const principal = await adminPrincipal(request, env);
+  return Boolean(principal && principal.permissions.includes(permission));
+}
+
+async function insertAdminAccount(env, { username, displayName, password, role, totpSecret, active = true }) {
+  const now = Math.floor(Date.now() / 1000);
+  const salt = crypto.getRandomValues(new Uint8Array(16));
+  const hash = await hashAdminPassword(password, salt);
+  const encryptedTotp = totpSecret ? await encryptAdminTotp(totpSecret, env) : null;
+  return env.DB.prepare(
+    `INSERT INTO admin_accounts
+      (username, display_name, password_hash, password_salt, password_iterations, totp_secret, role, active, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *`,
+  ).bind(
+    username, displayName, hash, base64url(salt), ADMIN_PBKDF2_ITERATIONS,
+    encryptedTotp, role, Number(active), now, now,
+  ).first();
+}
+
+async function adminAccountsApi(request, env, url) {
+  if (!env.DB) return privateJson({ error: "storage_not_configured" }, 503);
+  if (!adminAuthorized(request, env)) return privateJson({ error: "unauthorized" }, 401);
+
+  if (url.pathname === "/api/admin/accounts/bootstrap" && request.method === "POST") {
+    const count = await env.DB.prepare("SELECT COUNT(*) AS count FROM admin_accounts").first();
+    if (Number(count?.count || 0) > 0) return privateJson({ error: "accounts_already_initialized" }, 409);
+    const input = await readJson(request);
+    const username = normalizeAdminUsername(input?.username);
+    const displayName = validText(input?.displayName || username, 80) || username;
+    const password = input?.password;
+    const totpSecret = typeof input?.totpSecret === "string" ? input.totpSecret.trim().toUpperCase() : "";
+    if (!validAdminUsername(username) || !validAdminPassword(password) || totpSecret.length < 16) {
+      return privateJson({ error: "invalid_admin_account" }, 400);
+    }
+    try { base32Decode(totpSecret); } catch { return privateJson({ error: "invalid_totp_secret" }, 400); }
+    const row = await insertAdminAccount(env, {
+      username, displayName, password, role: "owner", totpSecret,
+    });
+    return privateJson({
+      account: publicAdminAccount(row),
+      totp: { secret: totpSecret, otpauthUri: totpUri(username, totpSecret) },
+    }, 201);
+  }
+
+  if (url.pathname === "/api/admin/accounts/authenticate" && request.method === "POST") {
+    const input = await readJson(request);
+    const username = normalizeAdminUsername(input?.username);
+    const password = input?.password;
+    const otp = typeof input?.otp === "string" ? input.otp.trim() : "";
+    if (!username || typeof password !== "string" || password.length > 256 || otp.length > 12) {
+      return privateJson({ error: "invalid_credentials" }, 400);
+    }
+    const row = await getAdminAccountByUsername(env, username);
+    if (!row) {
+      const count = await env.DB.prepare("SELECT COUNT(*) AS count FROM admin_accounts").first();
+      if (Number(count?.count || 0) === 0) return privateJson({ error: "accounts_not_initialized" }, 409);
+    }
+    if (!row || !row.active || !await verifyAdminPassword(password, row)) {
+      return privateJson({ error: "invalid_credentials" }, 401);
+    }
+    if (row.totp_secret) {
+      const secret = await decryptAdminTotp(row.totp_secret, env);
+      if (!await verifyAdminTotp(secret, otp)) return privateJson({ error: "invalid_totp" }, 401);
+    }
+    const now = Math.floor(Date.now() / 1000);
+    await env.DB.prepare("UPDATE admin_accounts SET last_login_at = ?, updated_at = ? WHERE id = ?")
+      .bind(now, now, row.id).run();
+    const updated = { ...row, last_login_at: now, updated_at: now };
+    return privateJson({
+      account: publicAdminAccount(updated),
+      permissions: await adminPermissionsForAccount(env, updated),
+    });
+  }
+
+  if (url.pathname === "/api/admin/accounts/me" && request.method === "GET") {
+    const id = Number(url.searchParams.get("id") || 0);
+    const row = await getAdminAccountById(env, id);
+    if (!row) return privateJson({ error: "account_not_found" }, 404);
+    if (!row.active) return privateJson({ error: "account_disabled" }, 403);
+    return privateJson({
+      account: publicAdminAccount(row),
+      permissions: await adminPermissionsForAccount(env, row),
+    });
+  }
+
+  if (url.pathname === "/api/admin/accounts/self/password" && request.method === "POST") {
+    const actor = await activeAdminActor(request, env);
+    if (!actor) return privateJson({ error: "forbidden" }, 403);
+    const input = await readJson(request);
+    if (!validAdminPassword(input?.newPassword) || typeof input?.currentPassword !== "string") {
+      return privateJson({ error: "invalid_password" }, 400);
+    }
+    if (!await verifyAdminPassword(input.currentPassword, actor)) {
+      return privateJson({ error: "invalid_current_password" }, 401);
+    }
+    if (actor.totp_secret) {
+      const secret = await decryptAdminTotp(actor.totp_secret, env);
+      if (!await verifyAdminTotp(secret, input.otp)) return privateJson({ error: "invalid_totp" }, 401);
+    }
+    if (input.currentPassword === input.newPassword) return privateJson({ error: "password_unchanged" }, 400);
+    const salt = crypto.getRandomValues(new Uint8Array(16));
+    const hash = await hashAdminPassword(input.newPassword, salt);
+    const sessionVersion = Number(actor.session_version || 1) + 1;
+    await env.DB.prepare(
+      "UPDATE admin_accounts SET password_hash = ?, password_salt = ?, password_iterations = ?, session_version = ?, updated_at = ? WHERE id = ?",
+    ).bind(hash, base64url(salt), ADMIN_PBKDF2_ITERATIONS, sessionVersion, Math.floor(Date.now() / 1000), actor.id).run();
+    return privateJson({ ok: true, sessionVersion });
+  }
+
+  if (url.pathname === "/api/admin/accounts/self/totp/setup" && request.method === "POST") {
+    const actor = await activeAdminActor(request, env);
+    if (!actor) return privateJson({ error: "forbidden" }, 403);
+    const input = await readJson(request);
+    if (typeof input?.currentPassword !== "string" || !await verifyAdminPassword(input.currentPassword, actor)) {
+      return privateJson({ error: "invalid_current_password" }, 401);
+    }
+    if (actor.totp_secret) {
+      const currentSecret = await decryptAdminTotp(actor.totp_secret, env);
+      if (!await verifyAdminTotp(currentSecret, input.otp)) return privateJson({ error: "invalid_totp" }, 401);
+    }
+    const secret = generatedTotpSecret();
+    const pending = await encryptAdminTotp(secret, env);
+    await env.DB.prepare("UPDATE admin_accounts SET totp_pending = ?, updated_at = ? WHERE id = ?")
+      .bind(pending, Math.floor(Date.now() / 1000), actor.id).run();
+    return privateJson({ secret, otpauthUri: totpUri(actor.username, secret) });
+  }
+
+  if (url.pathname === "/api/admin/accounts/self/totp/enable" && request.method === "POST") {
+    const actor = await activeAdminActor(request, env);
+    if (!actor) return privateJson({ error: "forbidden" }, 403);
+    if (!actor.totp_pending) return privateJson({ error: "no_pending_totp" }, 409);
+    const input = await readJson(request);
+    const secret = await decryptAdminTotp(actor.totp_pending, env);
+    if (!await verifyAdminTotp(secret, input?.otp)) return privateJson({ error: "invalid_totp" }, 401);
+    const sessionVersion = Number(actor.session_version || 1) + 1;
+    await env.DB.prepare(
+      "UPDATE admin_accounts SET totp_secret = ?, totp_pending = NULL, session_version = ?, updated_at = ? WHERE id = ?",
+    ).bind(actor.totp_pending, sessionVersion, Math.floor(Date.now() / 1000), actor.id).run();
+    return privateJson({ ok: true, sessionVersion });
+  }
+
+  if (url.pathname === "/api/admin/accounts" && request.method === "GET") {
+    const principal = await adminPrincipal(request, env);
+    if (!principal?.permissions.includes("accounts.manage")) return privateJson({ error: "forbidden" }, 403);
+    const result = await env.DB.prepare(
+      `SELECT a.* FROM admin_accounts a LEFT JOIN admin_roles r ON r.key = a.role
+       ORDER BY COALESCE(r.sort_order, 999), a.username COLLATE NOCASE`,
+    ).all();
+    return privateJson({
+      accounts: (result.results || []).map(publicAdminAccount),
+      roles: await listAdminRoles(env),
+    });
+  }
+
+  if (url.pathname === "/api/admin/accounts" && request.method === "POST") {
+    const principal = await adminPrincipal(request, env);
+    if (!principal?.permissions.includes("accounts.manage")) return privateJson({ error: "forbidden" }, 403);
+    const input = await readJson(request);
+    const username = normalizeAdminUsername(input?.username);
+    const displayName = validText(input?.displayName || username, 80) || username;
+    const password = input?.password;
+    const roleKey = normalizeAdminRoleKey(input?.role);
+    const role = validAdminRoleKey(roleKey) ? await getAdminRole(env, roleKey) : null;
+    if (!validAdminUsername(username) || !validAdminPassword(password) || !role) {
+      return privateJson({ error: "invalid_admin_account" }, 400);
+    }
+    if (principal.actor && principal.actor.role !== "owner" && role.key === "owner") {
+      return privateJson({ error: "forbidden" }, 403);
+    }
+    if (await getAdminAccountByUsername(env, username)) {
+      return privateJson({ error: "username_taken" }, 409);
+    }
+    const totpSecret = input?.requireTotp === false ? null : generatedTotpSecret();
+    const row = await insertAdminAccount(env, {
+      username, displayName, password, role: role.key, totpSecret, active: input?.active !== false,
+    });
+    return privateJson({
+      account: publicAdminAccount(row),
+      totp: totpSecret ? { secret: totpSecret, otpauthUri: totpUri(username, totpSecret) } : null,
+    }, 201);
+  }
+
+  const accountMatch = url.pathname.match(/^\/api\/admin\/accounts\/(\d+)$/);
+  if (accountMatch && request.method === "PATCH") {
+    const principal = await adminPrincipal(request, env);
+    if (!principal?.permissions.includes("accounts.manage")) return privateJson({ error: "forbidden" }, 403);
+    const actor = principal.actor;
+    const target = await getAdminAccountById(env, Number(accountMatch[1]));
+    if (!target) return privateJson({ error: "account_not_found" }, 404);
+    const input = await readJson(request);
+    if (!input || typeof input !== "object") return privateJson({ error: "invalid_json" }, 400);
+    const requestedRole = normalizeAdminRoleKey(input.role);
+    const roleRow = input.role === undefined
+      ? null
+      : (validAdminRoleKey(requestedRole) ? await getAdminRole(env, requestedRole) : null);
+    const role = input.role === undefined ? target.role : roleRow?.key || null;
+    const active = input.active === undefined ? Boolean(target.active) : input.active;
+    const displayName = input.displayName === undefined
+      ? (target.display_name || target.username)
+      : validText(input.displayName, 80, true);
+    if (!role || typeof active !== "boolean" || displayName === null) {
+      return privateJson({ error: "invalid_admin_account" }, 400);
+    }
+    if (actor && actor.role !== "owner" && (target.role === "owner" || role === "owner")) {
+      return privateJson({ error: "forbidden" }, 403);
+    }
+    if (actor && Number(target.id) === Number(actor.id) && (role !== target.role || active !== Boolean(target.active))) {
+      return privateJson({ error: "cannot_modify_self" }, 409);
+    }
+    if (target.role === "owner" && target.active && (role !== "owner" || !active)) {
+      const others = await env.DB.prepare(
+        "SELECT COUNT(*) AS count FROM admin_accounts WHERE role = 'owner' AND active = 1 AND id != ?",
+      ).bind(target.id).first();
+      if (Number(others?.count || 0) === 0) return privateJson({ error: "last_owner" }, 409);
+    }
+    const bumpSession = role !== target.role || active !== Boolean(target.active);
+    await env.DB.prepare(
+      "UPDATE admin_accounts SET display_name = ?, role = ?, active = ?, session_version = session_version + ?, updated_at = ? WHERE id = ?",
+    ).bind(displayName || target.username, role, Number(active), bumpSession ? 1 : 0, Math.floor(Date.now() / 1000), target.id).run();
+    return privateJson({ ok: true });
+  }
+
+  const resetPasswordMatch = url.pathname.match(/^\/api\/admin\/accounts\/(\d+)\/reset-password$/);
+  if (resetPasswordMatch && request.method === "POST") {
+    const principal = await adminPrincipal(request, env);
+    if (!principal?.permissions.includes("accounts.manage")) return privateJson({ error: "forbidden" }, 403);
+    const target = await getAdminAccountById(env, Number(resetPasswordMatch[1]));
+    if (!target) return privateJson({ error: "account_not_found" }, 404);
+    if (principal.actor && principal.actor.role !== "owner" && target.role === "owner") {
+      return privateJson({ error: "forbidden" }, 403);
+    }
+    const input = await readJson(request);
+    if (!validAdminPassword(input?.password)) return privateJson({ error: "invalid_password" }, 400);
+    const salt = crypto.getRandomValues(new Uint8Array(16));
+    const hash = await hashAdminPassword(input.password, salt);
+    await env.DB.prepare(
+      "UPDATE admin_accounts SET password_hash = ?, password_salt = ?, password_iterations = ?, session_version = session_version + 1, updated_at = ? WHERE id = ?",
+    ).bind(hash, base64url(salt), ADMIN_PBKDF2_ITERATIONS, Math.floor(Date.now() / 1000), target.id).run();
+    return privateJson({ ok: true });
+  }
+
+  const resetTotpMatch = url.pathname.match(/^\/api\/admin\/accounts\/(\d+)\/reset-2fa$/);
+  if (resetTotpMatch && request.method === "POST") {
+    const principal = await adminPrincipal(request, env);
+    if (!principal?.permissions.includes("accounts.manage")) return privateJson({ error: "forbidden" }, 403);
+    const target = await getAdminAccountById(env, Number(resetTotpMatch[1]));
+    if (!target) return privateJson({ error: "account_not_found" }, 404);
+    if (principal.actor && principal.actor.role !== "owner" && target.role === "owner") {
+      return privateJson({ error: "forbidden" }, 403);
+    }
+    const secret = generatedTotpSecret();
+    const encrypted = await encryptAdminTotp(secret, env);
+    await env.DB.prepare(
+      "UPDATE admin_accounts SET totp_secret = ?, totp_pending = NULL, session_version = session_version + 1, updated_at = ? WHERE id = ?",
+    ).bind(encrypted, Math.floor(Date.now() / 1000), target.id).run();
+    return privateJson({ totp: { secret, otpauthUri: totpUri(target.username, secret) } });
+  }
+
+  return privateJson({ error: "not_found" }, 404);
+}
+
+async function adminRolesApi(request, env, url) {
+  if (!env.DB) return privateJson({ error: "storage_not_configured" }, 503);
+  if (!adminAuthorized(request, env)) return privateJson({ error: "unauthorized" }, 401);
+  if (!await adminHasPermission(request, env, "roles.manage")) {
+    return privateJson({ error: "forbidden" }, 403);
+  }
+
+  if (url.pathname === "/api/admin/roles" && request.method === "GET") {
+    return privateJson({ roles: await listAdminRoles(env) });
+  }
+
+  if (url.pathname === "/api/admin/roles" && request.method === "POST") {
+    const input = await readJson(request);
+    if (!input || typeof input !== "object" || Array.isArray(input)) {
+      return privateJson({ error: "invalid_json" }, 400);
+    }
+    const key = normalizeAdminRoleKey(input.key);
+    const name = validText(input.name, 60);
+    const description = validText(input.description ?? "", 200, true);
+    const permissions = normalizeAdminPermissions(input.permissions);
+    if (!validAdminRoleKey(key) || !name || description === null || !permissions) {
+      return privateJson({ error: "invalid_admin_role" }, 400);
+    }
+    if (await getAdminRole(env, key)) return privateJson({ error: "role_key_taken" }, 409);
+    const now = Math.floor(Date.now() / 1000);
+    const order = await env.DB.prepare("SELECT COALESCE(MAX(sort_order), 0) + 10 AS next_order FROM admin_roles").first();
+    await env.DB.prepare(
+      `INSERT INTO admin_roles (key, name, description, permissions, builtin, sort_order, created_at, updated_at)
+       VALUES (?, ?, ?, ?, 0, ?, ?, ?)`,
+    ).bind(key, name, description, JSON.stringify(permissions), Number(order?.next_order || 60), now, now).run();
+    return privateJson({ role: publicAdminRole(await getAdminRole(env, key)) }, 201);
+  }
+
+  const resetMatch = url.pathname.match(/^\/api\/admin\/roles\/([a-z][a-z0-9_-]{1,31})\/reset$/);
+  if (resetMatch && request.method === "POST") {
+    const key = resetMatch[1];
+    const target = await getAdminRole(env, key);
+    if (!target) return privateJson({ error: "role_not_found" }, 404);
+    if (key === "owner") return privateJson({ error: "owner_role_locked" }, 409);
+    const defaults = DEFAULT_ADMIN_ROLES[key];
+    if (!defaults || !target.builtin) return privateJson({ error: "builtin_role_required" }, 409);
+    await env.DB.prepare(
+      "UPDATE admin_roles SET name = ?, description = ?, permissions = ?, updated_at = ? WHERE key = ?",
+    ).bind(defaults.name, defaults.description, JSON.stringify(defaults.permissions), Math.floor(Date.now() / 1000), key).run();
+    return privateJson({ role: publicAdminRole(await getAdminRole(env, key)) });
+  }
+
+  const roleMatch = url.pathname.match(/^\/api\/admin\/roles\/([a-z][a-z0-9_-]{1,31})$/);
+  if (roleMatch && request.method === "PATCH") {
+    const key = roleMatch[1];
+    const target = await getAdminRole(env, key);
+    if (!target) return privateJson({ error: "role_not_found" }, 404);
+    if (key === "owner") return privateJson({ error: "owner_role_locked" }, 409);
+    const input = await readJson(request);
+    if (!input || typeof input !== "object" || Array.isArray(input)) {
+      return privateJson({ error: "invalid_json" }, 400);
+    }
+    const name = input.name === undefined ? target.name : validText(input.name, 60);
+    const description = input.description === undefined
+      ? (target.description || "")
+      : validText(input.description, 200, true);
+    const permissions = input.permissions === undefined
+      ? parseAdminPermissions(target.permissions)
+      : normalizeAdminPermissions(input.permissions);
+    if (!name || description === null || !permissions) {
+      return privateJson({ error: "invalid_admin_role" }, 400);
+    }
+    await env.DB.prepare(
+      "UPDATE admin_roles SET name = ?, description = ?, permissions = ?, updated_at = ? WHERE key = ?",
+    ).bind(name, description, JSON.stringify(permissions), Math.floor(Date.now() / 1000), key).run();
+    return privateJson({ role: publicAdminRole(await getAdminRole(env, key)) });
+  }
+
+  if (roleMatch && request.method === "DELETE") {
+    const key = roleMatch[1];
+    const target = await getAdminRole(env, key);
+    if (!target) return privateJson({ error: "role_not_found" }, 404);
+    if (target.builtin) return privateJson({ error: "builtin_role_locked" }, 409);
+    if (Number(target.account_count || 0) > 0) return privateJson({ error: "role_in_use" }, 409);
+    await env.DB.prepare("DELETE FROM admin_roles WHERE key = ?").bind(key).run();
+    return privateJson({ deleted: true });
+  }
+
+  return privateJson({ error: "not_found" }, 404);
 }
 
 function base64url(bytes) {
@@ -103,14 +762,19 @@ async function authApi(request, env) {
     if (typeof accessToken !== "string" || accessToken.length < 20 || accessToken.length > 500) {
       return privateJson({ error: "invalid_access_token" }, 400);
     }
-    const upstreamResponse = await fetch("https://api.github.com/user", {
-      headers: {
-        Authorization: `Bearer ${accessToken}`,
-        Accept: "application/vnd.github+json",
-        "X-GitHub-Api-Version": "2022-11-28",
-        "User-Agent": "Voice-Mixer",
-      },
-    });
+    let upstreamResponse;
+    try {
+      upstreamResponse = await resilientFetch("https://api.github.com/user", {
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          Accept: "application/vnd.github+json",
+          "X-GitHub-Api-Version": "2022-11-28",
+          "User-Agent": "Voice-Mixer",
+        },
+      });
+    } catch {
+      return privateJson({ error: "github_unavailable" }, 502);
+    }
     if (!upstreamResponse.ok) return privateJson({ error: "github_authorization_failed" }, 401);
     const profile = await upstreamResponse.json();
     if (!Number.isSafeInteger(profile.id) || typeof profile.login !== "string") {
@@ -238,6 +902,17 @@ async function notificationApi(request, env, url) {
 
   if (!url.pathname.startsWith("/api/admin/")) return null;
   if (!adminAuthorized(request, env)) return privateJson({ error: "unauthorized" }, 401);
+  let adminPermission = null;
+  if (url.pathname === "/api/admin/metrics") adminPermission = "overview.read";
+  else if (url.pathname === "/api/admin/users" || url.pathname.startsWith("/api/admin/users/")) adminPermission = "users.manage";
+  else if (url.pathname === "/api/admin/errors" || url.pathname.startsWith("/api/admin/errors/")) adminPermission = "errors.manage";
+  else if (url.pathname === "/api/admin/notifications" || url.pathname.startsWith("/api/admin/notifications/") ||
+           url.pathname === "/api/admin/post-media" || url.pathname.startsWith("/api/admin/post-media/")) {
+    adminPermission = "posts.manage";
+  }
+  if (adminPermission && !await adminHasPermission(request, env, adminPermission)) {
+    return privateJson({ error: "forbidden" }, 403);
+  }
   if (url.pathname === "/api/admin/post-media" && request.method === "POST") {
     const length = Number(request.headers.get("content-length") || 0);
     if (length > POST_IMAGE_LIMIT + 32_000) return privateJson({ error: "file_too_large" }, 413);
@@ -399,26 +1074,78 @@ async function notificationApi(request, env, url) {
 
   if (url.pathname === "/api/admin/metrics" && request.method === "GET") {
     const days = Math.max(1, Math.min(365, Number(url.searchParams.get("days")) || 90));
+    const windowStart = `-${days} days`;
     const byVersion = await env.DB.prepare(
       "SELECT day, version, platform, launches FROM version_metrics WHERE day >= date('now', ?) ORDER BY day DESC, version, platform",
-    ).bind(`-${days} days`).all();
+    ).bind(windowStart).all();
     const byFeature = await env.DB.prepare(
       "SELECT day, feature, SUM(events) AS events, COUNT(DISTINCT github_id) AS users FROM feature_usage WHERE day >= date('now', ?) GROUP BY day, feature ORDER BY day DESC, feature",
-    ).bind(`-${days} days`).all();
+    ).bind(windowStart).all();
+    const byCounter = await env.DB.prepare(
+      `SELECT day, metric, SUM(value) AS value, COUNT(DISTINCT github_id) AS users
+       FROM usage_counters WHERE day >= date('now', ?)
+       GROUP BY day, metric ORDER BY day DESC, metric`,
+    ).bind(windowStart).all();
+    const counterTotals = await env.DB.prepare(
+      `SELECT metric, SUM(value) AS value, COUNT(DISTINCT github_id) AS users
+       FROM usage_counters WHERE day >= date('now', ?)
+       GROUP BY metric ORDER BY value DESC, metric`,
+    ).bind(windowStart).all();
     const totals = await env.DB.prepare("SELECT COUNT(*) AS users FROM users").first();
+    const activeToday = await env.DB.prepare(
+      "SELECT COUNT(DISTINCT github_id) AS users FROM daily_activity WHERE day = date('now')",
+    ).first();
+    const activeSevenDays = await env.DB.prepare(
+      "SELECT COUNT(DISTINCT github_id) AS users FROM daily_activity WHERE day >= date('now', '-6 days')",
+    ).first();
+    const newToday = await env.DB.prepare(
+      "SELECT COUNT(*) AS users FROM users WHERE substr(first_seen, 1, 10) = date('now')",
+    ).first();
     return privateJson({
       totalUsers: totals?.users || 0,
+      activeToday: activeToday?.users || 0,
+      activeSevenDays: activeSevenDays?.users || 0,
+      newToday: newToday?.users || 0,
       versions: byVersion.results || [],
       features: byFeature.results || [],
+      counters: byCounter.results || [],
+      counterTotals: counterTotals.results || [],
     });
   }
 
   if (url.pathname === "/api/admin/users" && request.method === "GET") {
-    const count = await env.DB.prepare("SELECT COUNT(*) AS total FROM users").first();
+    const query = (url.searchParams.get("q") || "").trim();
+    const state = url.searchParams.get("state") || "all";
+    const limit = Math.max(1, Math.min(200, Number(url.searchParams.get("limit")) || 100));
+    const offset = Math.max(0, Math.min(1_000_000, Number(url.searchParams.get("offset")) || 0));
+    if (query.length > 64 || !["all", "active", "blocked", "ignored"].includes(state)) {
+      return privateJson({ error: "invalid_user_filter" }, 400);
+    }
+    const where = [];
+    const values = [];
+    if (query) {
+      where.push("(instr(lower(login), ?) > 0 OR instr(lower(github_id), ?) > 0)");
+      values.push(query.toLowerCase(), query.toLowerCase());
+    }
+    if (state === "active") where.push("blocked = 0");
+    if (state === "blocked") where.push("blocked = 1");
+    if (state === "ignored") where.push("ignore_errors = 1");
+    const whereSql = where.length ? ` WHERE ${where.join(" AND ")}` : "";
+    const count = await env.DB.prepare(`SELECT COUNT(*) AS total FROM users${whereSql}`)
+      .bind(...values).first();
     const result = await env.DB.prepare(
-      "SELECT github_id AS id, login, first_seen AS firstSeen, last_seen AS lastSeen, launches, blocked, ignore_errors AS ignoreErrors FROM users ORDER BY launches DESC, last_seen DESC LIMIT 30",
-    ).all();
-    return privateJson({ total: count?.total || 0, users: result.results || [] });
+      `SELECT github_id AS id, login, first_seen AS firstSeen, last_seen AS lastSeen,
+        launches, blocked, ignore_errors AS ignoreErrors, admin_note AS adminNote
+       FROM users${whereSql} ORDER BY launches DESC, last_seen DESC, github_id LIMIT ? OFFSET ?`,
+    ).bind(...values, limit, offset).all();
+    const total = Number(count?.total || 0);
+    const users = result.results || [];
+    return privateJson({
+      total,
+      count: users.length,
+      hasMore: offset + users.length < total,
+      users,
+    });
   }
 
   if (url.pathname === "/api/admin/errors" && request.method === "GET") {
@@ -432,14 +1159,92 @@ async function notificationApi(request, env, url) {
   }
 
   const userMatch = url.pathname.match(/^\/api\/admin\/users\/(\d+)$/);
+  if (userMatch && request.method === "GET") {
+    const userId = userMatch[1];
+    const row = await env.DB.prepare(
+      `SELECT github_id, login, first_seen, last_seen, last_metric_day, launches,
+        blocked, ignore_errors, admin_note FROM users WHERE github_id = ?`,
+    ).bind(userId).first();
+    if (!row) return privateJson({ error: "user_not_found" }, 404);
+    const activity = await env.DB.prepare(
+      `SELECT day, version, platform FROM daily_activity
+       WHERE github_id = ? AND day >= date('now', '-89 days') ORDER BY day DESC LIMIT 90`,
+    ).bind(userId).all();
+    const features = await env.DB.prepare(
+      `SELECT feature, SUM(events) AS events, COUNT(DISTINCT day) AS days
+       FROM feature_usage WHERE github_id = ? AND day >= date('now', '-89 days')
+       GROUP BY feature ORDER BY events DESC, feature`,
+    ).bind(userId).all();
+    const counters = await env.DB.prepare(
+      `SELECT metric, SUM(value) AS value, COUNT(DISTINCT day) AS days
+       FROM usage_counters WHERE github_id = ? AND day >= date('now', '-89 days')
+       GROUP BY metric ORDER BY value DESC, metric`,
+    ).bind(userId).all();
+    const errors = await env.DB.prepare(
+      `SELECT id, day, version, platform, code, occurrences, created_at AS createdAt, state
+       FROM error_reports WHERE github_id = ? ORDER BY created_at DESC LIMIT 30`,
+    ).bind(userId).all();
+    const tickets = await env.DB.prepare(
+      `SELECT t.id, t.subject, t.kind, t.state, t.created_at, t.updated_at,
+        (SELECT COUNT(*) FROM support_messages m WHERE m.ticket_id = t.id) AS message_count
+       FROM support_tickets t WHERE t.github_id = ? ORDER BY t.updated_at DESC LIMIT 20`,
+    ).bind(userId).all();
+    const ticketTotals = await env.DB.prepare(
+      "SELECT state, COUNT(*) AS count FROM support_tickets WHERE github_id = ? GROUP BY state",
+    ).bind(userId).all();
+    const reactions = await env.DB.prepare(
+      "SELECT COUNT(*) AS count FROM notification_reactions WHERE github_id = ?",
+    ).bind(userId).first();
+    return privateJson({
+      user: {
+        id: row.github_id,
+        login: row.login,
+        firstSeen: row.first_seen,
+        lastSeen: row.last_seen,
+        lastMetricDay: row.last_metric_day,
+        launches: Number(row.launches || 0),
+        blocked: Boolean(row.blocked),
+        ignoreErrors: Boolean(row.ignore_errors),
+        adminNote: row.admin_note || "",
+      },
+      activity: activity.results || [],
+      features: features.results || [],
+      counters: counters.results || [],
+      errors: errors.results || [],
+      tickets: {
+        total: (ticketTotals.results || []).reduce((sum, item) => sum + Number(item.count || 0), 0),
+        recent: tickets.results || [],
+      },
+      reactions: Number(reactions?.count || 0),
+    });
+  }
+
   if (userMatch && request.method === "PATCH") {
     const input = await readJson(request);
-    if (!input || typeof input.blocked !== "boolean" || typeof input.ignoreErrors !== "boolean") {
+    if (!input || typeof input !== "object" || Array.isArray(input)) {
       return privateJson({ error: "invalid_user_flags" }, 400);
     }
-    await env.DB.prepare("UPDATE users SET blocked = ?, ignore_errors = ? WHERE github_id = ?")
-      .bind(Number(input.blocked), Number(input.ignoreErrors), userMatch[1]).run();
-    return privateJson({ ok: true });
+    const hasBlocked = Object.hasOwn(input, "blocked");
+    const hasIgnored = Object.hasOwn(input, "ignoreErrors");
+    const hasNote = Object.hasOwn(input, "adminNote");
+    if (!hasBlocked && !hasIgnored && !hasNote) return privateJson({ error: "invalid_user_flags" }, 400);
+    if ((hasBlocked && typeof input.blocked !== "boolean") ||
+        (hasIgnored && typeof input.ignoreErrors !== "boolean")) {
+      return privateJson({ error: "invalid_user_flags" }, 400);
+    }
+    const note = hasNote ? validText(input.adminNote, 1000, true) : null;
+    if (hasNote && note === null) return privateJson({ error: "invalid_admin_note" }, 400);
+    const current = await env.DB.prepare(
+      "SELECT blocked, ignore_errors, admin_note FROM users WHERE github_id = ?",
+    ).bind(userMatch[1]).first();
+    if (!current) return privateJson({ error: "user_not_found" }, 404);
+    const blocked = hasBlocked ? input.blocked : Boolean(current.blocked);
+    const ignoreErrors = hasIgnored ? input.ignoreErrors : Boolean(current.ignore_errors);
+    const adminNote = hasNote ? note : (current.admin_note || "");
+    await env.DB.prepare(
+      "UPDATE users SET blocked = ?, ignore_errors = ?, admin_note = ? WHERE github_id = ?",
+    ).bind(Number(blocked), Number(ignoreErrors), adminNote, userMatch[1]).run();
+    return privateJson({ ok: true, user: { id: userMatch[1], blocked, ignoreErrors, adminNote } });
   }
 
   const errorMatch = url.pathname.match(/^\/api\/admin\/errors\/(\d+)$/);
@@ -639,6 +1444,9 @@ async function ticketApi(request, env, url) {
   let user = null;
   if (admin) {
     if (!adminAuthorized(request, env)) return privateJson({ error: "unauthorized" }, 401);
+    if (!await adminHasPermission(request, env, "tickets.manage")) {
+      return privateJson({ error: "forbidden" }, 403);
+    }
   } else {
     user = await sessionUser(request, env);
     if (!user) return privateJson({ error: "unauthorized" }, 401);
@@ -790,6 +1598,9 @@ async function metricsApi(request, env) {
   if (input.errors !== undefined && (!Array.isArray(input.errors) || input.errors.length > ERROR_CODES.size)) {
     return privateJson({ error: "invalid_errors" }, 400);
   }
+  if (input.counters !== undefined && (!Array.isArray(input.counters) || input.counters.length > COUNTER_NAMES.size)) {
+    return privateJson({ error: "invalid_counters" }, 400);
+  }
   for (const event of input.features || []) {
     if (!FEATURE_NAMES.has(event?.name) || !Number.isSafeInteger(event.count) || event.count < 1 || event.count > 20000) {
       return privateJson({ error: "invalid_feature_event" }, 400);
@@ -798,6 +1609,12 @@ async function metricsApi(request, env) {
   for (const event of input.errors || []) {
     if (!ERROR_CODES.has(event?.code) || !Number.isSafeInteger(event.count) || event.count < 1 || event.count > 100) {
       return privateJson({ error: "invalid_error_event" }, 400);
+    }
+  }
+  for (const event of input.counters || []) {
+    if (!COUNTER_NAMES.has(event?.name) || !Number.isSafeInteger(event.value) ||
+        event.value < 1 || event.value > 1_000_000_000) {
+      return privateJson({ error: "invalid_counter_event" }, 400);
     }
   }
   const day = new Date().toISOString().slice(0, 10);
@@ -833,6 +1650,14 @@ async function metricsApi(request, env) {
     await env.DB.batch(input.errors.map((event) => env.DB.prepare(
       "INSERT INTO error_reports (day, github_id, login, version, platform, code, occurrences, created_at) VALUES (?, ?, ?, ?, ?, ?, MIN(?, 100), ?) ON CONFLICT(day, github_id, code) DO UPDATE SET occurrences = MIN(occurrences + excluded.occurrences, 100), created_at = excluded.created_at, state = CASE WHEN state = 'resolved' THEN 'new' ELSE state END",
     ).bind(day, user.github_id, user.login, version, platform, event.code, event.count, now)));
+  }
+
+  if (input.counters?.length) {
+    await env.DB.batch(input.counters.map((event) => env.DB.prepare(
+      `INSERT INTO usage_counters (day, github_id, metric, value) VALUES (?, ?, ?, MIN(?, 1000000000))
+       ON CONFLICT(day, github_id, metric) DO UPDATE SET
+         value = MIN(value + excluded.value, 1000000000)`,
+    ).bind(day, user.github_id, event.name, event.value)));
   }
 
   return privateJson({ ok: true }, 202);
@@ -910,16 +1735,11 @@ function cleanTop(payload) {
 }
 
 async function upstream(path, token) {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
-  try {
-    const response = await fetch(`${API_BASE}${path}`, {
+  const response = await resilientFetch(`${API_BASE}${path}`, {
       headers: { Authorization: `Bearer ${token}`, Accept: "application/json" },
-      signal: controller.signal,
-    });
-    if (!response.ok) return response.status === 404 ? null : Promise.reject(new Error(`DonateX HTTP ${response.status}`));
-    return response.json();
-  } finally { clearTimeout(timer); }
+    }, 2, TIMEOUT_MS);
+  if (!response.ok) return response.status === 404 ? null : Promise.reject(new Error(`DonateX HTTP ${response.status}`));
+  return response.json();
 }
 
 export default {
@@ -936,6 +1756,13 @@ export default {
     }
     const url = new URL(request.url);
     if (url.pathname === "/api/auth/session") return authApi(request, env);
+    if (url.pathname === "/api/admin/roles" ||
+        (/^\/api\/admin\/roles\/[a-z][a-z0-9_-]{1,31}(?:\/reset)?$/.test(url.pathname))) {
+      return adminRolesApi(request, env, url);
+    }
+    if (url.pathname === "/api/admin/accounts" || url.pathname.startsWith("/api/admin/accounts/")) {
+      return adminAccountsApi(request, env, url);
+    }
     if (url.pathname.startsWith("/api/media/")) {
       const result = await postMediaApi(request, env, url);
       return result || privateJson({ error: "not_found" }, 404);

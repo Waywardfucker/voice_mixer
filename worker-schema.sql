@@ -7,7 +7,8 @@ CREATE TABLE IF NOT EXISTS users (
   last_event_at INTEGER NOT NULL DEFAULT 0,
   launches INTEGER NOT NULL DEFAULT 0,
   blocked INTEGER NOT NULL DEFAULT 0,
-  ignore_errors INTEGER NOT NULL DEFAULT 0
+  ignore_errors INTEGER NOT NULL DEFAULT 0,
+  admin_note TEXT NOT NULL DEFAULT ''
 );
 
 CREATE INDEX IF NOT EXISTS users_top ON users (blocked, launches DESC, last_seen DESC);
@@ -39,6 +40,16 @@ CREATE TABLE IF NOT EXISTS feature_usage (
 );
 
 CREATE INDEX IF NOT EXISTS feature_usage_by_day ON feature_usage (day DESC, feature);
+
+CREATE TABLE IF NOT EXISTS usage_counters (
+  day TEXT NOT NULL,
+  github_id TEXT NOT NULL,
+  metric TEXT NOT NULL,
+  value INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (day, github_id, metric)
+);
+
+CREATE INDEX IF NOT EXISTS usage_counters_by_day ON usage_counters (day DESC, metric);
 
 CREATE TABLE IF NOT EXISTS error_reports (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -133,3 +144,52 @@ CREATE TABLE IF NOT EXISTS post_media (
 );
 
 CREATE INDEX IF NOT EXISTS post_media_created ON post_media (created_at DESC);
+
+CREATE TABLE IF NOT EXISTS admin_roles (
+  key TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  description TEXT NOT NULL DEFAULT '',
+  permissions TEXT NOT NULL DEFAULT '[]',
+  builtin INTEGER NOT NULL DEFAULT 0,
+  sort_order INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+
+INSERT OR IGNORE INTO admin_roles
+  (key, name, description, permissions, builtin, sort_order, created_at, updated_at)
+VALUES
+  ('owner', 'Владелец', 'Полный доступ, роли, команда и безопасность',
+   '["overview.read","users.manage","errors.manage","posts.manage","tickets.manage","accounts.manage","roles.manage"]',
+   1, 10, CAST(strftime('%s','now') AS INTEGER), CAST(strftime('%s','now') AS INTEGER)),
+  ('admin', 'Администратор', 'Пользователи, ошибки, объявления и обращения',
+   '["overview.read","users.manage","errors.manage","posts.manage","tickets.manage"]',
+   1, 20, CAST(strftime('%s','now') AS INTEGER), CAST(strftime('%s','now') AS INTEGER)),
+  ('editor', 'Редактор', 'Объявления, медиа и порядок ленты',
+   '["overview.read","posts.manage"]',
+   1, 30, CAST(strftime('%s','now') AS INTEGER), CAST(strftime('%s','now') AS INTEGER)),
+  ('support', 'Поддержка', 'Обращения пользователей и вложения',
+   '["overview.read","tickets.manage"]',
+   1, 40, CAST(strftime('%s','now') AS INTEGER), CAST(strftime('%s','now') AS INTEGER)),
+  ('viewer', 'Наблюдатель', 'Просмотр обзора без изменений',
+   '["overview.read"]',
+   1, 50, CAST(strftime('%s','now') AS INTEGER), CAST(strftime('%s','now') AS INTEGER));
+
+CREATE TABLE IF NOT EXISTS admin_accounts (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  username TEXT NOT NULL UNIQUE COLLATE NOCASE,
+  display_name TEXT NOT NULL DEFAULT '',
+  password_hash TEXT NOT NULL,
+  password_salt TEXT NOT NULL,
+  password_iterations INTEGER NOT NULL DEFAULT 210000,
+  totp_secret TEXT,
+  totp_pending TEXT,
+  role TEXT NOT NULL DEFAULT 'viewer',
+  active INTEGER NOT NULL DEFAULT 1,
+  session_version INTEGER NOT NULL DEFAULT 1,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  last_login_at INTEGER
+);
+
+CREATE INDEX IF NOT EXISTS admin_accounts_role ON admin_accounts (role, active, username);

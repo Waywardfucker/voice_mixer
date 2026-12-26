@@ -248,7 +248,7 @@ fn downloading(rel: &Release, progress: DownloadProgress) -> State {
 }
 
 fn agent() -> Result<ureq::Agent, String> {
-    let builder = ureq::AgentBuilder::new();
+    let builder = crate::net::builder();
     #[cfg(windows)]
     let builder = {
         let tls = native_tls::TlsConnector::new().map_err(|e| format!("TLS: {e}"))?;
@@ -439,12 +439,14 @@ fn get_asset(agent: &ureq::Agent, url: &str, timeout: Duration) -> Result<ureq::
         if remaining.is_zero() {
             return Err("истекло время загрузки".into());
         }
-        let resp = agent
-            .get(&url)
-            .set("Accept-Encoding", "identity")
-            .timeout(remaining)
-            .call()
-            .map_err(request_error)?;
+        let resp = crate::net::request_with_retry(|| {
+            agent
+                .get(&url)
+                .set("Accept-Encoding", "identity")
+                .timeout(remaining)
+                .call()
+        })
+        .map_err(request_error)?;
         if !matches!(resp.status(), 301 | 302 | 303 | 307 | 308) {
             return require_ok(resp);
         }
@@ -483,12 +485,14 @@ fn request_error(e: ureq::Error) -> String {
 fn fetch_latest() -> Result<Option<Release>, String> {
     let agent = agent()?;
     let url = format!("https://api.github.com/repos/{REPO}/releases/latest");
-    let response = agent
-        .get(&url)
-        .set("Accept", "application/vnd.github+json")
-        .timeout(METADATA_TIMEOUT)
-        .call()
-        .map_err(|e| format!("не удалось проверить обновления: {}", request_error(e)))?;
+    let response = crate::net::request_with_retry(|| {
+        agent
+            .get(&url)
+            .set("Accept", "application/vnd.github+json")
+            .timeout(METADATA_TIMEOUT)
+            .call()
+    })
+    .map_err(|e| format!("не удалось проверить обновления: {}", request_error(e)))?;
     let bytes = limited_response(require_ok(response)?, MAX_RELEASE_BYTES)?;
     let rel: GhRelease =
         serde_json::from_slice(&bytes).map_err(|e| format!("непонятный ответ GitHub ({e})"))?;

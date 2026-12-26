@@ -209,7 +209,7 @@ impl Center {
                     self.loading = false;
                     self.loading_older = false;
                     self.error = true;
-                    ctx.request_repaint_after(Duration::from_secs(900));
+                    ctx.request_repaint_after(notification_retry_delay(true));
                     feed_failed = true;
                 }
                 Err(TryRecvError::Empty) => self.pending = Some(pending),
@@ -338,8 +338,7 @@ impl Center {
         for (index, item) in self.items.iter().enumerate() {
             let is_read = self.read_ids.contains(&item.id);
             let expanded = self.expanded_ids.contains(&item.id);
-            let title =
-                replace_brand_emoji_fallbacks(&without_emoji_variation_selectors(&item.title));
+            let title = replace_brand_emoji_fallbacks(&normalize_emoji_text(&item.title));
             let post_reactions = item.reactions.clone();
             let my_reaction_count = post_reactions.iter().filter(|entry| entry.mine).count();
             let post_id = item.id;
@@ -433,7 +432,7 @@ impl Center {
                                 if !item.summary.trim().is_empty() {
                                     ui.label(
                                         RichText::new(replace_brand_emoji_fallbacks(
-                                            &without_emoji_variation_selectors(&item.summary),
+                                            &normalize_emoji_text(&item.summary),
                                         ))
                                         .strong()
                                         .color(palette_dim()),
@@ -443,7 +442,7 @@ impl Center {
                                 // The CommonMark fetch feature loads linked images. Keep author text
                                 // from triggering third-party requests, then append only uploads
                                 // served by this project's media endpoint.
-                                let mut body = without_emoji_variation_selectors(&item.body)
+                                let mut body = normalize_emoji_text(&item.body)
                                     .replace("![", "\\![");
                                 body = expand_brand_emoji_images(&body);
                                 for media in &item.media {
@@ -477,7 +476,7 @@ impl Center {
                                 ui.add_space(4.0);
                                 ui.label(
                                     RichText::new(replace_brand_emoji_fallbacks(
-                                        &without_emoji_variation_selectors(&item.summary),
+                                            &normalize_emoji_text(&item.summary),
                                     ))
                                     .color(palette_dim()),
                                 );
@@ -621,36 +620,49 @@ fn expand_brand_emoji_images(text: &str) -> String {
         })
 }
 
-fn without_emoji_variation_selectors(text: &str) -> String {
+/// Removes format characters that ab_glyph cannot shape and keycap marks that
+/// would otherwise turn into missing-glyph boxes. Emoji codepoints themselves
+/// are kept intact and rendered by the bundled Noto Emoji fallback font.
+fn normalize_emoji_text(text: &str) -> String {
     text.chars()
-        .filter(|character| !matches!(*character, '\u{fe0e}' | '\u{fe0f}'))
+        .filter(|character| {
+            !matches!(
+                *character,
+                '\u{fe0e}' | '\u{fe0f}' | '\u{200d}' | '\u{20e3}'
+            )
+        })
         .collect::<String>()
-        .replace("🎙", "[микрофон]")
-        .replace("🙂", ":)")
 }
 
 fn fetch_page(url: &str, token: Option<&str>) -> Result<PageResponse, ()> {
-    let mut request = ureq::get(url)
-        .set("User-Agent", "Voice-Mixer")
-        .set("Accept", "application/json")
-        .timeout(Duration::from_secs(8));
-    if let Some(token) = token {
-        request = request.set("Authorization", &format!("Bearer {token}"));
-    }
-    let response = request.call().map_err(|_| ())?;
+    let response = crate::net::request_with_retry(|| {
+        let mut request = crate::net::agent()
+            .get(url)
+            .set("User-Agent", "Voice-Mixer")
+            .set("Accept", "application/json")
+            .timeout(Duration::from_secs(10));
+        if let Some(token) = token {
+            request = request.set("Authorization", &format!("Bearer {token}"));
+        }
+        request.call()
+    })
+    .map_err(|_| ())?;
     let text = response.into_string().map_err(|_| ())?;
     serde_json::from_str(&text).map_err(|_| ())
 }
 
 fn post_reaction(url: &str, token: &str, reaction: &str) -> Result<Vec<ReactionCount>, ()> {
     let body = serde_json::json!({ "reaction": reaction }).to_string();
-    let response = ureq::post(url)
-        .set("User-Agent", "Voice-Mixer")
-        .set("Content-Type", "application/json")
-        .set("Authorization", &format!("Bearer {token}"))
-        .timeout(Duration::from_secs(8))
-        .send_string(&body)
-        .map_err(|_| ())?;
+    let response = crate::net::request_with_retry(|| {
+        crate::net::agent()
+            .post(url)
+            .set("User-Agent", "Voice-Mixer")
+            .set("Content-Type", "application/json")
+            .set("Authorization", &format!("Bearer {token}"))
+            .timeout(Duration::from_secs(10))
+            .send_string(&body)
+    })
+    .map_err(|_| ())?;
     let body = response.into_string().map_err(|_| ())?;
     serde_json::from_str::<ReactionResponse>(&body)
         .map(|response| response.reactions)
@@ -767,10 +779,10 @@ mod tests {
     }
 
     #[test]
-    fn unsupported_emoji_are_mapped_to_glyphs_present_in_all_interface_fonts() {
+    fn emoji_codepoints_are_preserved_while_unshapeable_format_characters_are_removed() {
         assert_eq!(
-            without_emoji_variation_selectors("🎙️ кофе 🙂 ☕"),
-            "[микрофон] кофе :) ☕"
+            normalize_emoji_text("🎙️ кофе 🙂 ☕ 👨‍👩‍👧‍👦 1️⃣"),
+            "🎙 кофе 🙂 ☕ 👨👩👧👦 1"
         );
     }
 

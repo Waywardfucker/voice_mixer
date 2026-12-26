@@ -233,15 +233,18 @@ fn sleep_cancellable(duration: Duration, cancel: &AtomicBool) -> bool {
 }
 
 fn request_device_code() -> Result<DeviceCode, String> {
-    let response = ureq::post(DEVICE_CODE_URL)
-        .set("Accept", "application/json")
-        .set(
-            "User-Agent",
-            concat!("Voice-Mixer/", env!("CARGO_PKG_VERSION")),
-        )
-        .timeout(Duration::from_secs(10))
-        .send_form(&[("client_id", CLIENT_ID)])
-        .map_err(|error| format!("Не удалось запросить код GitHub: {error}"))?;
+    let response = crate::net::request_with_retry(|| {
+        crate::net::agent()
+            .post(DEVICE_CODE_URL)
+            .set("Accept", "application/json")
+            .set(
+                "User-Agent",
+                concat!("Voice-Mixer/", env!("CARGO_PKG_VERSION")),
+            )
+            .timeout(Duration::from_secs(10))
+            .send_form(&[("client_id", CLIENT_ID)])
+    })
+    .map_err(|error| format!("Не удалось запросить код GitHub: {error}"))?;
     let body = response
         .into_string()
         .map_err(|error| format!("Не удалось прочитать ответ GitHub: {error}"))?;
@@ -269,19 +272,22 @@ enum TokenPoll {
 }
 
 fn request_access_token(device_code: &str) -> Result<TokenPoll, String> {
-    let response = ureq::post(ACCESS_TOKEN_URL)
-        .set("Accept", "application/json")
-        .set(
-            "User-Agent",
-            concat!("Voice-Mixer/", env!("CARGO_PKG_VERSION")),
-        )
-        .timeout(Duration::from_secs(10))
-        .send_form(&[
-            ("client_id", CLIENT_ID),
-            ("device_code", device_code),
-            ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
-        ])
-        .map_err(|error| format!("Не удалось проверить авторизацию GitHub: {error}"))?;
+    let response = crate::net::request_with_retry(|| {
+        crate::net::agent()
+            .post(ACCESS_TOKEN_URL)
+            .set("Accept", "application/json")
+            .set(
+                "User-Agent",
+                concat!("Voice-Mixer/", env!("CARGO_PKG_VERSION")),
+            )
+            .timeout(Duration::from_secs(10))
+            .send_form(&[
+                ("client_id", CLIENT_ID),
+                ("device_code", device_code),
+                ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
+            ])
+    })
+    .map_err(|error| format!("Не удалось проверить авторизацию GitHub: {error}"))?;
     let body = response
         .into_string()
         .map_err(|error| format!("Не удалось прочитать ответ GitHub: {error}"))?;
@@ -311,17 +317,19 @@ fn parse_token_poll(body: &str) -> Result<TokenPoll, serde_json::Error> {
 
 pub fn check_starred(token: &str) -> Result<bool, StarApiError> {
     let authorization = format!("Bearer {token}");
-    match ureq::get(STAR_STATUS_URL)
-        .set("Accept", "application/vnd.github+json")
-        .set("X-GitHub-Api-Version", "2022-11-28")
-        .set(
-            "User-Agent",
-            concat!("Voice-Mixer/", env!("CARGO_PKG_VERSION")),
-        )
-        .set("Authorization", &authorization)
-        .timeout(Duration::from_secs(10))
-        .call()
-    {
+    match crate::net::request_with_retry(|| {
+        crate::net::agent()
+            .get(STAR_STATUS_URL)
+            .set("Accept", "application/vnd.github+json")
+            .set("X-GitHub-Api-Version", "2022-11-28")
+            .set(
+                "User-Agent",
+                concat!("Voice-Mixer/", env!("CARGO_PKG_VERSION")),
+            )
+            .set("Authorization", &authorization)
+            .timeout(Duration::from_secs(10))
+            .call()
+    }) {
         Ok(response) => status_is_starred(response.status()),
         Err(ureq::Error::Status(status, _)) => status_is_starred(status),
         Err(ureq::Error::Transport(error)) => Err(StarApiError::Transport(error.to_string())),

@@ -9,11 +9,12 @@ Worker хранит аккаунты, дневные счётчики, агре�
 3. Скопируйте `wrangler.toml.example` в `wrangler.toml` и замените `database_id` значением из ответа Cloudflare.
 4. Примените схему командой `npx wrangler d1 execute voice-mixer --remote --file worker-schema.sql`.
    Для уже созданной базы при последующих изменениях применяйте новые миграции командой `npx wrangler d1 migrations apply voice-mixer --remote`.
-5. Установите секреты Worker. Для `AUTH_SIGNING_KEY` используйте случайную строку от 32 байт. Для `ADMIN_API_TOKEN` создайте отдельный случайный секрет и установите то же значение как секрет Vercel-проекта админ-панели.
+5. Установите секреты Worker. Для `AUTH_SIGNING_KEY`, `ADMIN_API_TOKEN` и `ADMIN_ENCRYPTION_KEY` используйте отдельные случайные строки длиной не менее 32 байт. `ADMIN_API_TOKEN` также понадобится Vercel-проекту закрытой админ-панели. `ADMIN_ENCRYPTION_KEY` шифрует секреты Google Authenticator в D1 и должен оставаться неизменным после создания аккаунтов.
 
    ```sh
    npx wrangler secret put AUTH_SIGNING_KEY
    npx wrangler secret put ADMIN_API_TOKEN
+   npx wrangler secret put ADMIN_ENCRYPTION_KEY
    ```
 
 6. Разверните API командой `npx wrangler deploy` и проверьте `/api/notifications`.
@@ -30,6 +31,7 @@ Worker хранит аккаунты, дневные счётчики, агре�
 - `POST /api/admin/notifications/reorder` сохраняет новый порядок опубликованных записей. В запросе должны быть перечислены все их ID без пропусков и повторов.
 - `POST /api/tickets` и `/api/tickets/:id/messages` принимают обращения и вложения авторизованных пользователей. Скачивание вложения доступно только автору тикета или администратору.
 - `POST /api/admin/post-media` загружает изображение для публикации. `/api/media/:id` отдаёт его только пока оно прикреплено к опубликованной записи.
+- `/api/admin/accounts/*` управляет закрытыми аккаунтами панели, ролями, паролями и Google Authenticator. Первый владелец создаётся один раз из прежнего доступа Vercel, дальнейшие аккаунты создаёт владелец из панели.
 - `/api/admin/*` доступен только серверу закрытой панели при наличии `ADMIN_API_TOKEN`.
 
 Панель должна обращаться к административным маршрутам через серверные обработчики Vercel. `ADMIN_API_TOKEN` нельзя отправлять в браузер или включать в публичные файлы.

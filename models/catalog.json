@@ -1,0 +1,255 @@
+{
+  "schema_version": 2,
+  "policy": {
+    "verification": "Only allowlisted public repositories with a stable release, immutable commit, declared weights license and GitHub SHA-256 asset digest are included.",
+    "distribution": "Catalog stores metadata and links. Voice weights remain in the author's GitHub release.",
+    "legal_notice": "Verification checks metadata and file integrity. It does not replace the user's duty to follow the model license or voice rights."
+  },
+  "models": [
+    {
+      "id": "zakuro-rvc-v2",
+      "name": "柘榴 · RVC v2 (40 kHz)",
+      "description": "Японский голос Такашимы Дзакуро для RVC v2, 40 kHz, один говорящий.",
+      "format": "RVC v2 (.pth)",
+      "compatibility": {
+        "voice_mixer": "conversion-required",
+        "status": "upstream-rvc",
+        "manual_install": true
+      },
+      "license": {
+        "spdx": "MIT",
+        "name": "MIT License",
+        "scope": "weights",
+        "url": "https://github.com/IMUKI666/zakuro-rvc-v2/blob/3d02ad12d33fdc968eb713533757bb831740705f/LICENSE",
+        "verified_from": "LICENSE"
+      },
+      "source": {
+        "repository": "IMUKI666/zakuro-rvc-v2",
+        "url": "https://github.com/IMUKI666/zakuro-rvc-v2",
+        "release_url": "https://github.com/IMUKI666/zakuro-rvc-v2/releases/tag/v1.0.1",
+        "tag": "v1.0.1",
+        "commit": "3d02ad12d33fdc968eb713533757bb831740705f",
+        "published_at": "2026-12-11T16:41:57Z",
+        "release_publisher": "IMUKI666",
+        "archived": false
+      },
+      "authors": [
+        {
+          "name": "IMUKI666",
+          "github_login": "IMUKI666",
+          "tag": "@IMUKI666",
+          "profile_url": "https://github.com/IMUKI666",
+          "roles": [
+            "repository_publisher",
+            "model_publisher"
+          ]
+        }
+      ],
+      "credits": [
+        {
+          "name": "RVC-Project / Retrieval-based-Voice-Conversion-WebUI",
+          "roles": [
+            "rvc_engine"
+          ],
+          "url": "https://github.com/RVC-Project/Retrieval-based-Voice-Conversion-WebUI"
+        }
+      ],
+      "artifacts": [
+        {
+          "name": "zakuro-v2-40k.pth",
+          "kind": "weights",
+          "required": true,
+          "size": 55231118,
+          "sha256": "9d0983dd269fd9b1ec23d5514c41902562837f1154393ecfed9b7333cbced88d",
+          "url": "https://github.com/IMUKI666/zakuro-rvc-v2/releases/download/v1.0.1/zakuro-v2-40k.pth"
+        }
+      ],
+      "recommended": {
+        "pitch_shift": 0,
+        "index_rate": 0.0,
+        "rms_mix_rate": 1.0,
+        "f0_method": "rmvpe"
+      },
+      "verification": {
+        "status": "verified",
+        "method": "GitHub API, pinned commit, declared license text, release SHA-256 digest",
+        "checks": [
+          "public-active-repository",
+          "owner-author-tagged",
+          "stable-release",
+          "immutable-commit",
+          "license-evidence",
+          "asset-sha256-digest"
+        ]
+      }
+    },
+    {
+      "id": "xiaoqi-rvc-v2",
+      "name": "七 (Xiaoqi) · RVC v2 (40 kHz)",
+      "description": "Китайский женский голос Сяоци для RVC v2, 40 kHz, с дополнительным индексом поиска.",
+      "format": "RVC v2 (.pth + .index)",
+      "compatibility": {
+        "voice_mixer": "conversion-required",
+        "status": "upstream-rvc",
+        "manual_install": true
+      },
+      "license": {
+        "spdx": "CC-BY-NC-SA-4.0",
+        "name": "Creative Commons Attribution-NonCommercial-ShareAlike 4.0",
+        "scope": "weights",
+        "url": "https://github.com/bydsmg/xiaoqi-rvc-model/blob/a82a6908570febe07ab74bc9079df2ebd1683656/LICENSE",
+        "verified_from": "LICENSE"
+      },
+      "source": {
+        "repository": "bydsmg/xiaoqi-rvc-model",
+        "url": "https://github.com/bydsmg/xiaoqi-rvc-model",
+        "release_url": "https://github.com/bydsmg/xiaoqi-rvc-model/releases/tag/v1.0.0",
+        "tag": "v1.0.0",
+        "commit": "a82a6908570febe07ab74bc9079df2ebd1683656",
+        "published_at": "2026-12-11T13:01:26Z",
+        "release_publisher": "bydsmg",
+        "archived": false
+      },
+      "authors": [
+        {
+          "name": "bydsmg",
+          "github_login": "bydsmg",
+          "tag": "@bydsmg",
+          "profile_url": "https://github.com/bydsmg",
+          "roles": [
+            "repository_publisher"
+          ]
+        }
+      ],
+      "credits": [
+        {
+          "name": "来点电子盐",
+          "roles": [
+            "model_author"
+          ]
+        }
+      ],
+      "artifacts": [
+        {
+          "name": "xiaoqi.pth",
+          "kind": "weights",
+          "required": true,
+          "size": 55222703,
+          "sha256": "ae3db19d250a81ea3cec93db15970375c22480455e2efbf0d3e59cacb88a7b7b",
+          "url": "https://github.com/bydsmg/xiaoqi-rvc-model/releases/download/v1.0.0/xiaoqi.pth"
+        },
+        {
+          "name": "added_IVF2051_Flat_nprobe_1_xiaoqi_v2.index",
+          "kind": "index",
+          "required": false,
+          "size": 252775739,
+          "sha256": "0c9040fa5fd49a66ad4751247cca05aa9ccfddece932b7248d9c03a1479c72fc",
+          "url": "https://github.com/bydsmg/xiaoqi-rvc-model/releases/download/v1.0.0/added_IVF2051_Flat_nprobe_1_xiaoqi_v2.index"
+        }
+      ],
+      "recommended": {
+        "pitch_shift": 0,
+        "index_rate": 0.6,
+        "rms_mix_rate": 0.0,
+        "f0_method": "rmvpe"
+      },
+      "verification": {
+        "status": "verified",
+        "method": "GitHub API, pinned commit, declared license text, release SHA-256 digest",
+        "checks": [
+          "public-active-repository",
+          "owner-author-tagged",
+          "stable-release",
+          "immutable-commit",
+          "license-evidence",
+          "asset-sha256-digest"
+        ]
+      }
+    },
+    {
+      "id": "yangyang-rvc-v3-48k",
+      "name": "秧秧 (Yangyang) · RVC v3 (48 kHz)",
+      "description": "Фанатская RVC-модель голоса Янъян из Wuthering Waves, 48 kHz, версия v3.",
+      "format": "RVC v2 architecture (.pth + .index), 48 kHz",
+      "compatibility": {
+        "voice_mixer": "conversion-required",
+        "status": "upstream-rvc",
+        "manual_install": true
+      },
+      "license": {
+        "spdx": "CC-BY-NC-4.0",
+        "name": "Creative Commons Attribution-NonCommercial 4.0",
+        "scope": "weights",
+        "url": "https://github.com/IRIS-SCI/yangyang-rvc/blob/f8dabc26f8b382bf21bf3b15de0614156e7d1a9d/README.md",
+        "verified_from": "README.md"
+      },
+      "source": {
+        "repository": "IRIS-SCI/yangyang-rvc",
+        "url": "https://github.com/IRIS-SCI/yangyang-rvc",
+        "release_url": "https://github.com/IRIS-SCI/yangyang-rvc/releases/tag/v1.0.0",
+        "tag": "v1.0.0",
+        "commit": "f8dabc26f8b382bf21bf3b15de0614156e7d1a9d",
+        "published_at": "2026-10-28T12:01:52Z",
+        "release_publisher": "IRIS-SCI",
+        "archived": false
+      },
+      "authors": [
+        {
+          "name": "IRIS-SCI",
+          "github_login": "IRIS-SCI",
+          "tag": "@IRIS-SCI",
+          "profile_url": "https://github.com/IRIS-SCI",
+          "roles": [
+            "repository_publisher",
+            "model_publisher"
+          ]
+        }
+      ],
+      "credits": [
+        {
+          "name": "库洛游戏 (Kuro Games)",
+          "roles": [
+            "character_rights_holder"
+          ],
+          "url": "https://www.kurogames.com"
+        }
+      ],
+      "artifacts": [
+        {
+          "name": "yangyang_v3_48k.pth",
+          "kind": "weights",
+          "required": true,
+          "size": 57534975,
+          "sha256": "1ef5450bcc71adc1d0773e13897365e8dbe9344b03c21405c421b4402335ca48",
+          "url": "https://github.com/IRIS-SCI/yangyang-rvc/releases/download/v1.0.0/yangyang_v3_48k.pth"
+        },
+        {
+          "name": "yangyang_v3_48k.index",
+          "kind": "index",
+          "required": false,
+          "size": 46086225,
+          "sha256": "61aaccde03c03d54e1ca7ba5b8921d13c5a5b795906c357a490843fb8a99f773",
+          "url": "https://github.com/IRIS-SCI/yangyang-rvc/releases/download/v1.0.0/yangyang_v3_48k.index"
+        }
+      ],
+      "recommended": {
+        "pitch_shift": 0,
+        "index_rate": 0.75,
+        "rms_mix_rate": 1.0,
+        "f0_method": "rmvpe"
+      },
+      "verification": {
+        "status": "verified",
+        "method": "GitHub API, pinned commit, declared license text, release SHA-256 digest",
+        "checks": [
+          "public-active-repository",
+          "owner-author-tagged",
+          "stable-release",
+          "immutable-commit",
+          "license-evidence",
+          "asset-sha256-digest"
+        ]
+      }
+    }
+  ]
+}

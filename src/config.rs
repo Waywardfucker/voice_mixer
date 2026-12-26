@@ -1,3 +1,4 @@
+use crate::ai_models::{normalize_presets, ModelPreset};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -579,6 +580,16 @@ pub struct Config {
     /// Идентификатор выбранного голоса
     pub voice_active: String,
     pub voices: Vec<VoiceCfg>,
+    /// Отдельные настройки-пресеты для каждой локальной ИИ-модели.
+    pub ai_model_presets: Vec<ModelPreset>,
+    /// Включить преобразование голоса выбранной локальной ИИ-моделью.
+    pub ai_voice_enabled: bool,
+    /// ID выбранной модели из каталога моделей пользователя.
+    pub ai_voice_model: String,
+    /// Пользовательская папка установленных ИИ-моделей. Пусто — папка по умолчанию.
+    pub ai_models_dir: String,
+    /// ID пресета, применяемого к выбранной ИИ-модели.
+    pub ai_voice_preset: String,
     /// «ask» — спрашивать перед установкой, «auto» — устанавливать автоматически (только при совпадении контрольной суммы)
     pub update_mode: String,
     pub sounds: Vec<SoundCfg>,
@@ -612,6 +623,11 @@ impl Default for Config {
             voice_enabled: false,
             voice_active: "robot".into(),
             voices: default_voices(),
+            ai_model_presets: Vec::new(),
+            ai_voice_enabled: false,
+            ai_voice_model: String::new(),
+            ai_models_dir: String::new(),
+            ai_voice_preset: String::new(),
             update_mode: "ask".into(),
             sounds: vec![],
             binds: vec![],
@@ -756,6 +772,7 @@ impl Config {
                 .map(|v| v.id.clone())
                 .unwrap_or_default();
         }
+        normalize_presets(&mut self.ai_model_presets);
         let mut used = std::collections::HashSet::new();
         let mut next = self.sounds.iter().map(|s| s.id).max().unwrap_or(0) + 1;
         for s in self.sounds.iter_mut() {
@@ -782,6 +799,21 @@ impl Config {
                     std::fs::rename(&tmp, &p)
                 });
             }
+        }
+    }
+
+    /// Каталог раздельно устанавливаемых ИИ-моделей по умолчанию.
+    pub fn default_ai_models_dir() -> PathBuf {
+        Self::base_dir().join("models").join("ai-voices")
+    }
+
+    /// Активная папка моделей с учётом пользовательской настройки.
+    pub fn ai_models_path(&self) -> PathBuf {
+        let custom = self.ai_models_dir.trim();
+        if custom.is_empty() {
+            Self::default_ai_models_dir()
+        } else {
+            PathBuf::from(custom)
         }
     }
 
@@ -886,6 +918,7 @@ mod tests {
         assert!(config.telemetry_enabled);
         assert!(config.telemetry_last_day.is_empty());
         assert!(config.notification_read_ids.is_empty());
+        assert!(config.ai_model_presets.is_empty());
     }
 
     #[test]

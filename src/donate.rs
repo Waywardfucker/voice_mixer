@@ -84,10 +84,13 @@ impl Data {
             .name("donatex".into())
             .spawn(move || {
                 let result = (|| -> Result<Response, ()> {
-                    let response = ureq::get(PROXY_URL)
-                        .timeout(Duration::from_secs(8))
-                        .call()
-                        .map_err(|_| ())?;
+                    let response = crate::net::request_with_retry(|| {
+                        crate::net::agent()
+                            .get(PROXY_URL)
+                            .timeout(Duration::from_secs(10))
+                            .call()
+                    })
+                    .map_err(|_| ())?;
                     if response.status() != 200 {
                         return Err(());
                     }
@@ -341,6 +344,7 @@ pub struct Platform {
     pub handle: &'static str,
     pub url: &'static str,
     pub qr: Option<&'static [u8]>,
+    pub qr_size: f32,
 }
 
 /// Наши платформы. Чтобы добавить новую, достаточно дописать строку (QR-картинка необязательна).
@@ -351,6 +355,7 @@ pub const PLATFORMS: &[Platform] = &[
         handle: "@voice.mixer.wwproject",
         url: "https://www.tiktok.com/@voice.mixer.wwproject",
         qr: Some(TIKTOK_QR),
+        qr_size: 184.0,
     },
     Platform {
         name: "YouTube",
@@ -358,6 +363,7 @@ pub const PLATFORMS: &[Platform] = &[
         handle: "@VOICEMIXER",
         url: "https://www.youtube.com/@VOICEMIXER",
         qr: Some(YOUTUBE_QR),
+        qr_size: 184.0,
     },
 ];
 
@@ -545,6 +551,28 @@ mod animation_tests {
             Some("https://www.youtube.com/@VOICEMIXER")
         );
         assert!(image::load_from_memory(YOUTUBE_QR).is_ok());
+    }
+
+    #[test]
+    fn tiktok_qr_uses_a_large_square_canvas_and_display_size() {
+        let tiktok = PLATFORMS
+            .iter()
+            .find(|platform| platform.name == "TikTok")
+            .expect("TikTok platform must be listed");
+        let image = image::load_from_memory(TIKTOK_QR).expect("TikTok QR must decode");
+        assert_eq!((image.width(), image.height()), (720, 720));
+        assert!(tiktok.qr_size >= 160.0);
+    }
+
+    #[test]
+    fn all_platform_qr_codes_use_the_same_display_size() {
+        let sizes = PLATFORMS
+            .iter()
+            .filter(|platform| platform.qr.is_some())
+            .map(|platform| platform.qr_size)
+            .collect::<Vec<_>>();
+        assert!(sizes.len() >= 2);
+        assert!(sizes.iter().all(|size| *size == sizes[0]));
     }
 
     #[test]

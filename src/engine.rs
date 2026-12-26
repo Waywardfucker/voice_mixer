@@ -92,6 +92,14 @@ pub struct Source {
     /// Выбранный голос (None — смена голоса выключена)
     voice: Mutex<Option<VoiceCfg>>,
     voice_ver: AtomicU64,
+    /// Модель ИИ-голоса и её активные параметры.
+    ai_voice: Mutex<Option<crate::ai_models::AiVoiceConfig>>,
+    ai_voice_ver: AtomicU64,
+    /// RVC-модель загружена и готова принимать звук из микрофонного callback.
+    #[cfg(target_os = "linux")]
+    ai_ready: AtomicBool,
+    #[cfg(target_os = "linux")]
+    ai_status: Mutex<String>,
     /// Текущее сжатие компрессора, дБ (биты f32)
     comp_gr: AtomicU32,
     pub vad: AtomicU32,
@@ -112,6 +120,12 @@ impl Source {
             params_ver: AtomicU64::new(0),
             voice: Mutex::new(None),
             voice_ver: AtomicU64::new(0),
+            ai_voice: Mutex::new(None),
+            ai_voice_ver: AtomicU64::new(0),
+            #[cfg(target_os = "linux")]
+            ai_ready: AtomicBool::new(false),
+            #[cfg(target_os = "linux")]
+            ai_status: Mutex::new("ИИ-голос выключен".into()),
             comp_gr: AtomicU32::new(0),
             vad: AtomicU32::new(0),
             status: Mutex::new(String::new()),
@@ -134,6 +148,52 @@ impl Source {
             *cur = v;
             self.voice_ver.fetch_add(1, Relaxed);
         }
+    }
+
+    /// Включить или выключить ИИ-преобразование микрофона.
+    pub fn set_ai_voice(&self, v: Option<crate::ai_models::AiVoiceConfig>) {
+        let mut cur = self.ai_voice.lock().unwrap();
+        if *cur != v {
+            *cur = v;
+            self.ai_voice_ver.fetch_add(1, Relaxed);
+            #[cfg(target_os = "linux")]
+            {
+                *self.ai_status.lock().unwrap() = if cur.is_some() {
+                    "ИИ-голос запускается".into()
+                } else {
+                    "ИИ-голос выключен".into()
+                };
+            }
+        }
+    }
+
+    pub fn ai_voice_config(&self) -> Option<crate::ai_models::AiVoiceConfig> {
+        self.ai_voice.lock().unwrap().clone()
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn ai_voice_revision(&self) -> u64 {
+        self.ai_voice_ver.load(Relaxed)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn ai_ready(&self) -> bool {
+        self.ai_ready.load(Relaxed)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn set_ai_ready(&self, ready: bool) {
+        self.ai_ready.store(ready, Relaxed);
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn ai_status(&self) -> String {
+        self.ai_status.lock().unwrap().clone()
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn set_ai_status(&self, status: impl Into<String>) {
+        *self.ai_status.lock().unwrap() = status.into();
     }
 
     /// Сжатие компрессора сейчас, дБ.
@@ -721,6 +781,10 @@ where
     let mut ver_seen = src.params_ver.load(Relaxed);
     let mut voice_fx = VoiceFx::new();
     let mut voice_ver_seen = src.voice_ver.load(Relaxed);
+    let mut ai_voice_ver_seen = src.ai_voice_ver.load(Relaxed);
+    let mut ai_voice = src.ai_voice_config();
+    #[cfg(target_os = "linux")]
+    let ai_tx = crate::linux_ai_voice::spawn_worker(src.clone(), out_rate);
     let mut voice_on = false;
     let mut voice_usage = VoiceUsageClock::default();
     if let Some(v) = src.voice.lock().unwrap().as_ref() {
@@ -764,6 +828,16 @@ where
                 voice_on = voice.is_some();
                 let next_voice_id = voice.as_ref().map(|voice| voice.id.clone());
                 voice_usage.select_voice(next_voice_id);
+            }
+
+            let av = src.ai_voice_ver.load(Relaxed);
+            if av != ai_voice_ver_seen {
+                ai_voice_ver_seen = av;
+                ai_voice = src.ai_voice_config();
+                #[cfg(target_os = "linux")]
+                if ai_voice.is_none() {
+                    ai_tx.disable(av);
+                }
             }
 
             stereo.clear();
@@ -829,6 +903,19 @@ where
 
             dsp.post(&mut proc);
             src.comp_gr.store(dsp.gr_db.to_bits(), Relaxed);
+            if let Some(_config) = ai_voice.as_ref() {
+                #[cfg(target_os = "linux")]
+                {
+                    if src.ai_ready() {
+                        ai_tx.push(ai_voice_ver_seen, _config.clone(), &proc);
+                        return;
+                    }
+                    // While the model loads (or after a load error) keep the
+                    // dry microphone path alive and let the worker know which
+                    // config should be loaded.
+                    ai_tx.ensure_config(ai_voice_ver_seen, _config.clone());
+                }
+            }
             if voice_on {
                 voice_fx.process(&mut proc);
                 if let Some(stats) = stats.as_ref() {
@@ -967,6 +1054,23 @@ impl Engine {
             }
         }
         self.shared.mic.set_voice(voice);
+        let ai_voice = if cfg.ai_voice_enabled && !cfg.ai_voice_model.is_empty() {
+            let preset = cfg.ai_model_presets.iter().find(|preset| {
+                preset.id == cfg.ai_voice_preset && preset.model_id == cfg.ai_voice_model
+            });
+            let settings = preset
+                .map(|preset| preset.settings.clone())
+                .unwrap_or_default();
+            Some(crate::ai_models::AiVoiceConfig {
+                model_dir: cfg.ai_models_path().join(&cfg.ai_voice_model),
+                pitch_shift: settings.pitch_shift.round() as i32,
+                speaker_id: settings.speaker_id as usize,
+                rms_mix_rate: settings.rms_mix_rate,
+            })
+        } else {
+            None
+        };
+        self.shared.mic.set_ai_voice(ai_voice);
 
         self.apps
             .retain(|a| cfg.apps.iter().any(|c| c.exe.eq_ignore_ascii_case(&a.exe)));

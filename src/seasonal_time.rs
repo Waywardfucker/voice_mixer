@@ -84,14 +84,17 @@ impl SeasonClock {
 }
 
 fn fetch_online_utc() -> Option<DateTime<Utc>> {
-    let response = ureq::get("https://api.github.com")
-        .set(
-            "User-Agent",
-            concat!("Voice-Mixer/", env!("CARGO_PKG_VERSION")),
-        )
-        .timeout(Duration::from_secs(8))
-        .call()
-        .ok()?;
+    let response = crate::net::request_with_retry(|| {
+        crate::net::agent()
+            .get("https://api.github.com")
+            .set(
+                "User-Agent",
+                concat!("Voice-Mixer/", env!("CARGO_PKG_VERSION")),
+            )
+            .timeout(Duration::from_secs(10))
+            .call()
+    })
+    .ok()?;
     parse_http_date(response.header("Date")?)
 }
 

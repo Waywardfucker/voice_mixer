@@ -207,7 +207,10 @@ impl SupportCenter {
         ui.columns(2, |columns| {
             columns[0].group(|ui| {
                 ui.label(RichText::new("Мои обращения").strong());
-                egui::ScrollArea::vertical().max_height(520.0).show(ui, |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt("support_tickets_scroll")
+                    .max_height(520.0)
+                    .show(ui, |ui| {
                     for ticket in &self.tickets {
                         let selected = self.selected == Some(ticket.id);
                         let title = format!("{}\n{} · {} сообщения · {} · {}", ticket.subject, ticket.message_count, kind_label(&ticket.kind), state_label(&ticket.state), format_time(ticket.updated_at));
@@ -221,7 +224,10 @@ impl SupportCenter {
             columns[1].group(|ui| {
                 if self.selected.is_some() {
                     ui.label(RichText::new("Переписка").strong());
-                    egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
+                    egui::ScrollArea::vertical()
+                        .id_salt("support_messages_scroll")
+                        .max_height(360.0)
+                        .show(ui, |ui| {
                         for message in &self.messages {
                             ui.separator();
                             ui.horizontal(|ui| {
@@ -438,12 +444,15 @@ impl SupportCenter {
 }
 
 fn http_get(url: &str, token: &str) -> Result<ureq::Response, String> {
-    ureq::get(url)
-        .set("Authorization", &format!("Bearer {token}"))
-        .set("User-Agent", "Voice-Mixer")
-        .timeout(std::time::Duration::from_secs(30))
-        .call()
-        .map_err(|e| http_error(e))
+    crate::net::request_with_retry(|| {
+        crate::net::agent()
+            .get(url)
+            .set("Authorization", &format!("Bearer {token}"))
+            .set("User-Agent", "Voice-Mixer")
+            .timeout(std::time::Duration::from_secs(30))
+            .call()
+    })
+    .map_err(http_error)
 }
 fn get_json<T: for<'de> Deserialize<'de>>(url: &str, token: &str) -> Result<T, String> {
     let response = http_get(url, token)?;
@@ -483,16 +492,19 @@ fn post_multipart(
         body.extend_from_slice(b"\r\n");
     }
     body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
-    ureq::post(url)
-        .set("Authorization", &format!("Bearer {token}"))
-        .set("User-Agent", "Voice-Mixer")
-        .set(
-            "Content-Type",
-            &format!("multipart/form-data; boundary={boundary}"),
-        )
-        .timeout(std::time::Duration::from_secs(60))
-        .send_bytes(&body)
-        .map_err(http_error)?;
+    crate::net::request_with_retry(|| {
+        crate::net::agent()
+            .post(url)
+            .set("Authorization", &format!("Bearer {token}"))
+            .set("User-Agent", "Voice-Mixer")
+            .set(
+                "Content-Type",
+                &format!("multipart/form-data; boundary={boundary}"),
+            )
+            .timeout(std::time::Duration::from_secs(60))
+            .send_bytes(&body)
+    })
+    .map_err(http_error)?;
     Ok(())
 }
 fn http_error(error: ureq::Error) -> String {

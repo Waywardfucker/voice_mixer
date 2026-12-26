@@ -110,31 +110,10 @@ fn cached_session_user(token: &str) -> Option<SessionUser> {
     })
 }
 
-fn retry_with_backoff<T, E>(
-    mut request: impl FnMut() -> Result<T, E>,
-    mut retryable: impl FnMut(&E) -> bool,
-    mut pause: impl FnMut(Duration),
-) -> Result<T, E> {
-    for attempt in 0..3 {
-        match request() {
-            Err(error) if attempt < 2 && retryable(&error) => {
-                pause(Duration::from_millis(500 * (1 << attempt)));
-            }
-            result => return result,
-        }
-    }
-    unreachable!("the retry loop always returns its final result")
-}
-
-fn retry_network<T>(request: impl FnMut() -> Result<T, ureq::Error>) -> Result<T, ureq::Error> {
-    retry_with_backoff(
-        request,
-        |error| {
-            matches!(error, ureq::Error::Transport(_))
-                || matches!(error, ureq::Error::Status(status, _) if *status >= 500)
-        },
-        thread::sleep,
-    )
+fn retry_network(
+    request: impl FnMut() -> Result<ureq::Response, ureq::Error>,
+) -> Result<ureq::Response, ureq::Error> {
+    crate::net::request_with_retry(request)
 }
 
 fn session_http_error(status: u16, body: &str) -> String {
@@ -412,7 +391,8 @@ fn default_interval() -> u64 {
 
 fn request_device_code() -> Result<DeviceCode, String> {
     let response = retry_network(|| {
-        ureq::post(DEVICE_CODE_URL)
+        crate::net::agent()
+            .post(DEVICE_CODE_URL)
             .set("Accept", "application/json")
             .set("User-Agent", "Voice-Mixer")
             .timeout(Duration::from_secs(10))
@@ -427,7 +407,8 @@ fn request_device_code() -> Result<DeviceCode, String> {
 
 fn poll_access_token(device_code: &str) -> Result<Option<String>, PollError> {
     let response = retry_network(|| {
-        ureq::post(ACCESS_TOKEN_URL)
+        crate::net::agent()
+            .post(ACCESS_TOKEN_URL)
             .set("Accept", "application/json")
             .set("User-Agent", "Voice-Mixer")
             .timeout(Duration::from_secs(10))
@@ -463,7 +444,8 @@ fn create_session(access_token: &str) -> Result<(String, SessionUser), String> {
     let payload = serde_json::json!({ "accessToken": access_token }).to_string();
     let response =
         match retry_network(|| {
-            ureq::post(SESSION_URL)
+            crate::net::agent()
+                .post(SESSION_URL)
                 .set("content-type", "application/json")
                 .set("User-Agent", "Voice-Mixer")
                 .timeout(Duration::from_secs(12))
@@ -498,7 +480,8 @@ fn create_session(access_token: &str) -> Result<(String, SessionUser), String> {
 
 fn verify_session(token: &str) -> Result<(Option<String>, SessionUser), String> {
     let response = retry_network(|| {
-        ureq::get(SESSION_URL)
+        crate::net::agent()
+            .get(SESSION_URL)
             .set("Authorization", &format!("Bearer {token}"))
             .set("User-Agent", "Voice-Mixer")
             .timeout(Duration::from_secs(10))
@@ -601,7 +584,7 @@ mod tests {
 
         let mut attempts = 0;
         let mut delays = Vec::new();
-        let result = retry_with_backoff(
+        let result = crate::net::retry_with_backoff(
             || {
                 attempts += 1;
                 if attempts < 3 {
@@ -621,7 +604,7 @@ mod tests {
         );
 
         let mut permanent_attempts = 0;
-        let result: Result<(), _> = retry_with_backoff(
+        let result: Result<(), _> = crate::net::retry_with_backoff(
             || {
                 permanent_attempts += 1;
                 Err(Failure::Permanent)

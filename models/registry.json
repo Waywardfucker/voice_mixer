@@ -1,0 +1,156 @@
+{
+  "schema_version": 1,
+  "models": [
+    {
+      "id": "zakuro-rvc-v2",
+      "name": "柘榴 · RVC v2 (40 kHz)",
+      "description": "Японский голос Такашимы Дзакуро для RVC v2, 40 kHz, один говорящий.",
+      "repository": "IMUKI666/zakuro-rvc-v2",
+      "license": {
+        "spdx": "MIT",
+        "name": "MIT License",
+        "scope": "weights",
+        "repository_license_keys": ["mit"],
+        "file": "LICENSE",
+        "checks": [
+          {
+            "path": "README.md",
+            "contains": [
+              "按 [MIT 许可证](LICENSE) 发布本仓库文档和推理权重",
+              "MIT 允许商用、修改和再分发"
+            ]
+          }
+        ]
+      },
+      "authors": [
+        {
+          "name": "IMUKI666",
+          "github_login": "IMUKI666",
+          "roles": ["repository_publisher", "model_publisher"]
+        }
+      ],
+      "credits": [
+        {
+          "name": "RVC-Project / Retrieval-based-Voice-Conversion-WebUI",
+          "url": "https://github.com/RVC-Project/Retrieval-based-Voice-Conversion-WebUI",
+          "roles": ["rvc_engine"]
+        }
+      ],
+      "assets": [
+        { "name": "zakuro-v2-40k.pth", "kind": "weights" }
+      ],
+      "format": "RVC v2 (.pth)",
+      "compatibility": "conversion-required",
+      "recommended": {
+        "pitch_shift": 0,
+        "index_rate": 0.0,
+        "rms_mix_rate": 1.0,
+        "f0_method": "rmvpe"
+      }
+    },
+    {
+      "id": "xiaoqi-rvc-v2",
+      "name": "七 (Xiaoqi) · RVC v2 (40 kHz)",
+      "description": "Китайский женский голос Сяоци для RVC v2, 40 kHz, с дополнительным индексом поиска.",
+      "repository": "bydsmg/xiaoqi-rvc-model",
+      "license": {
+        "spdx": "CC-BY-NC-SA-4.0",
+        "name": "Creative Commons Attribution-NonCommercial-ShareAlike 4.0",
+        "scope": "weights",
+        "file": "LICENSE",
+        "checks": [
+          {
+            "path": "README.md",
+            "contains": [
+              "模型权重：**CC BY-NC-SA 4.0**",
+              "使用时请署名原作者：**来点电子盐**"
+            ]
+          },
+          {
+            "path": "LICENSE",
+            "contains": [
+              "Creative Commons Attribution-NonCommercial-ShareAlike 4.0",
+              "署名"
+            ]
+          }
+        ]
+      },
+      "authors": [
+        {
+          "name": "bydsmg",
+          "github_login": "bydsmg",
+          "roles": ["repository_publisher"]
+        }
+      ],
+      "credits": [
+        {
+          "name": "来点电子盐",
+          "roles": ["model_author"]
+        }
+      ],
+      "assets": [
+        { "name": "xiaoqi.pth", "kind": "weights", "required": true },
+        {
+          "name": "added_IVF2051_Flat_nprobe_1_xiaoqi_v2.index",
+          "kind": "index",
+          "required": false
+        }
+      ],
+      "format": "RVC v2 (.pth + .index)",
+      "compatibility": "conversion-required",
+      "recommended": {
+        "pitch_shift": 0,
+        "index_rate": 0.6,
+        "rms_mix_rate": 0.0,
+        "f0_method": "rmvpe"
+      }
+    },
+    {
+      "id": "yangyang-rvc-v3-48k",
+      "name": "秧秧 (Yangyang) · RVC v3 (48 kHz)",
+      "description": "Фанатская RVC-модель голоса Янъян из Wuthering Waves, 48 kHz, версия v3.",
+      "repository": "IRIS-SCI/yangyang-rvc",
+      "license": {
+        "spdx": "CC-BY-NC-4.0",
+        "name": "Creative Commons Attribution-NonCommercial 4.0",
+        "scope": "weights",
+        "file": "README.md",
+        "checks": [
+          {
+            "path": "README.md",
+            "contains": [
+              "模型权重以 **CC BY-NC 4.0** 发布",
+              "禁止商业用途"
+            ]
+          }
+        ]
+      },
+      "authors": [
+        {
+          "name": "IRIS-SCI",
+          "github_login": "IRIS-SCI",
+          "roles": ["repository_publisher", "model_publisher"]
+        }
+      ],
+      "credits": [
+        {
+          "name": "库洛游戏 (Kuro Games)",
+          "url": "https://www.kurogames.com",
+          "roles": ["character_rights_holder"]
+        }
+      ],
+      "assets": [
+        { "name": "yangyang_v3_48k.pth", "kind": "weights", "required": true },
+        { "name": "yangyang_v3_48k.index", "kind": "index", "required": false }
+      ],
+      "format": "RVC v2 architecture (.pth + .index), 48 kHz",
+      "compatibility": "conversion-required",
+      "recommended": {
+        "pitch_shift": 0,
+        "index_rate": 0.75,
+        "rms_mix_rate": 1.0,
+        "f0_method": "rmvpe"
+      }
+    }
+  ]
+}

@@ -73,7 +73,7 @@ jobs:
       - name: Package release assets
         run: |
           archive="$RUNNER_TEMP/voice-mixer-linux-x86_64.tar.gz"
-          tar -czf "$archive" -C target/release voice-mixer -C "$GITHUB_WORKSPACE" LICENSE linux/README.md
+          tar -czf "$archive" -C target/release voice-mixer -C "$GITHUB_WORKSPACE" LICENSE THIRD_PARTY_NOTICES.md linux/README.md models/README.md
           (cd "$RUNNER_TEMP" && sha256sum voice-mixer-linux-x86_64.tar.gz > voice-mixer-linux-x86_64.tar.gz.sha256)
 
       - name: Upload Linux assets

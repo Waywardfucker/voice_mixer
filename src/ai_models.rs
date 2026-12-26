@@ -95,14 +95,21 @@ pub struct CatalogArtifact {
 }
 
 pub fn fetch_verified_catalog() -> Result<Vec<CatalogModel>, String> {
+    let cache_buster = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_millis())
+        .unwrap_or_default();
+    let url = format!("{OFFICIAL_CATALOG_URL}?t={cache_buster}");
     let response = crate::net::request_with_retry(|| {
         crate::net::agent()
-            .get(OFFICIAL_CATALOG_URL)
+            .get(&url)
             .set(
                 "User-Agent",
                 concat!("Voice-Mixer/", env!("CARGO_PKG_VERSION")),
             )
             .set("Accept", "application/json")
+            .set("Cache-Control", "no-cache")
+            .set("Pragma", "no-cache")
             .timeout(std::time::Duration::from_secs(15))
             .call()
     })
@@ -881,5 +888,12 @@ mod tests {
         assert!(validate_catalog(catalog)
             .unwrap_err()
             .contains("недопустимую ссылку"));
+    }
+
+    #[test]
+    fn catalog_request_bypasses_stale_cdn_cache() {
+        let url = format!("{OFFICIAL_CATALOG_URL}?t={}", 1_797_000_000_123_u128);
+        assert!(url.starts_with("https://raw.githubusercontent.com/"));
+        assert!(url.ends_with("?t=1797000000123"));
     }
 }

@@ -8,7 +8,7 @@
   "models": [
     {
       "id": "zakuro-rvc-v2",
-      "name": "柘榴 · RVC v2 (40 kHz)",
+      "name": "Zakuro · RVC v2 (40 kHz)",
       "description": "Японский голос Такашимы Дзакуро для RVC v2, 40 kHz, один говорящий.",
       "format": "RVC v2 (.pth)",
       "compatibility": {
@@ -85,7 +85,7 @@
     },
     {
       "id": "xiaoqi-rvc-v2",
-      "name": "七 (Xiaoqi) · RVC v2 (40 kHz)",
+      "name": "Xiaoqi · RVC v2 (40 kHz)",
       "description": "Китайский женский голос Сяоци для RVC v2, 40 kHz, с дополнительным индексом поиска.",
       "format": "RVC v2 (.pth + .index)",
       "compatibility": {
@@ -168,7 +168,7 @@
     },
     {
       "id": "yangyang-rvc-v3-48k",
-      "name": "秧秧 (Yangyang) · RVC v3 (48 kHz)",
+      "name": "Yangyang · RVC v3 (48 kHz)",
       "description": "Фанатская RVC-модель голоса Янъян из Wuthering Waves, 48 kHz, версия v3.",
       "format": "RVC v2 architecture (.pth + .index), 48 kHz",
       "compatibility": {

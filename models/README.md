@@ -14,13 +14,13 @@
 
 | Модель | Авторы и публикатор | Лицензия весов | Версия | Совместимость |
 | --- | --- | --- | --- | --- |
-| [柘榴 · RVC v2 (40 kHz)](https://github.com/IMUKI666/zakuro-rvc-v2/releases/tag/v1.0.1) | [@IMUKI666](https://github.com/IMUKI666) | `MIT` | `v1.0.1` | Нужна конвертация в `.bpk` |
-| [七 (Xiaoqi) · RVC v2 (40 kHz)](https://github.com/bydsmg/xiaoqi-rvc-model/releases/tag/v1.0.0) | [@bydsmg](https://github.com/bydsmg), 来点电子盐 | `CC-BY-NC-SA-4.0` | `v1.0.0` | Нужна конвертация в `.bpk` |
-| [秧秧 (Yangyang) · RVC v3 (48 kHz)](https://github.com/IRIS-SCI/yangyang-rvc/releases/tag/v1.0.0) | [@IRIS-SCI](https://github.com/IRIS-SCI) | `CC-BY-NC-4.0` | `v1.0.0` | Нужна конвертация в `.bpk` |
+| [Zakuro · RVC v2 (40 kHz)](https://github.com/IMUKI666/zakuro-rvc-v2/releases/tag/v1.0.1) | [@IMUKI666](https://github.com/IMUKI666) | `MIT` | `v1.0.1` | Нужна конвертация в `.bpk` |
+| [Xiaoqi · RVC v2 (40 kHz)](https://github.com/bydsmg/xiaoqi-rvc-model/releases/tag/v1.0.0) | [@bydsmg](https://github.com/bydsmg), 来点电子盐 | `CC-BY-NC-SA-4.0` | `v1.0.0` | Нужна конвертация в `.bpk` |
+| [Yangyang · RVC v3 (48 kHz)](https://github.com/IRIS-SCI/yangyang-rvc/releases/tag/v1.0.0) | [@IRIS-SCI](https://github.com/IRIS-SCI) | `CC-BY-NC-4.0` | `v1.0.0` | Нужна конвертация в `.bpk` |
 
 ### Карточки моделей
 
-#### 柘榴 · RVC v2 (40 kHz)
+#### Zakuro · RVC v2 (40 kHz)
 
 Японский голос Такашимы Дзакуро для RVC v2, 40 kHz, один говорящий.
 
@@ -34,7 +34,7 @@
 | --- | --- | ---: | --- |
 | [`zakuro-v2-40k.pth`](https://github.com/IMUKI666/zakuro-rvc-v2/releases/download/v1.0.1/zakuro-v2-40k.pth) | `weights` | 52.7 МиБ | `9d0983dd269fd9b1ec23d5514c41902562837f1154393ecfed9b7333cbced88d` |
 
-#### 七 (Xiaoqi) · RVC v2 (40 kHz)
+#### Xiaoqi · RVC v2 (40 kHz)
 
 Китайский женский голос Сяоци для RVC v2, 40 kHz, с дополнительным индексом поиска.
 
@@ -49,7 +49,7 @@
 | [`xiaoqi.pth`](https://github.com/bydsmg/xiaoqi-rvc-model/releases/download/v1.0.0/xiaoqi.pth) | `weights` | 52.7 МиБ | `ae3db19d250a81ea3cec93db15970375c22480455e2efbf0d3e59cacb88a7b7b` |
 | [`added_IVF2051_Flat_nprobe_1_xiaoqi_v2.index`](https://github.com/bydsmg/xiaoqi-rvc-model/releases/download/v1.0.0/added_IVF2051_Flat_nprobe_1_xiaoqi_v2.index) | `index` | 241.1 МиБ | `0c9040fa5fd49a66ad4751247cca05aa9ccfddece932b7248d9c03a1479c72fc` |
 
-#### 秧秧 (Yangyang) · RVC v3 (48 kHz)
+#### Yangyang · RVC v3 (48 kHz)
 
 Фанатская RVC-модель голоса Янъян из Wuthering Waves, 48 kHz, версия v3.
 

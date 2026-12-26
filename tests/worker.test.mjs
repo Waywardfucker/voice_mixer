@@ -444,9 +444,15 @@ test("admin accounts bootstrap, authenticate, assign roles and rotate passwords 
       body: { username: "Owner", displayName: "Владелец", password: ownerPassword, totpSecret: ownerSecret },
     });
     assert.equal(bootstrap.status, 201);
-    const owner = (await bootstrap.json()).account;
+    const bootstrapBody = await bootstrap.json();
+    const owner = bootstrapBody.account;
     assert.equal(owner.role, "owner");
     assert.equal(owner.hasTotp, true);
+    assert.equal(owner.lastLoginAt, owner.updatedAt);
+    assert.deepEqual(bootstrapBody.permissions, [
+      "overview.read", "users.manage", "errors.manage", "posts.manage",
+      "tickets.manage", "accounts.manage", "roles.manage",
+    ]);
     assert.equal((await call(ctx.env, "/api/admin/accounts/bootstrap", {
       method: "POST", admin: true,
       body: { username: "another", password: ownerPassword, totpSecret: ownerSecret },

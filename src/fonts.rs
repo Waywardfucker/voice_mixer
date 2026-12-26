@@ -126,7 +126,7 @@ mod tests {
 
     #[test]
     fn bundled_emoji_font_covers_common_and_new_emoji_for_every_interface_font() {
-        let samples = "😀 😂 🥹 😍 😎 🤔 👀 👍 🫶 🎉 🔥 💜 ❤️ ✨ 🎤 🎧 🔊 🫠 🫡 🫣 🫥 🩷 🪿 🪼 🫩";
+        let samples = "😀 😂 🥹 😍 😎 🤔 👀 👍 🫶 🎉 🔥 💜 ❤️ ✨ 🎤 🎧 🔊 🫠 🫡 🫣 🫥 🩷 🪿 🪼 🫩 🪾 🫆 🫜";
         for choice in ["", "inter", "plex", "jetbrains"] {
             let ctx = egui::Context::default();
             apply(&ctx, choice);

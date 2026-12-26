@@ -389,8 +389,13 @@ async function adminAccountsApi(request, env, url) {
     const row = await insertAdminAccount(env, {
       username, displayName, password, role: "owner", totpSecret,
     });
+    const now = Math.floor(Date.now() / 1000);
+    await env.DB.prepare("UPDATE admin_accounts SET last_login_at = ?, updated_at = ? WHERE id = ?")
+      .bind(now, now, row.id).run();
+    const created = { ...row, last_login_at: now, updated_at: now };
     return privateJson({
-      account: publicAdminAccount(row),
+      account: publicAdminAccount(created),
+      permissions: await adminPermissionsForAccount(env, created),
       totp: { secret: totpSecret, otpauthUri: totpUri(username, totpSecret) },
     }, 201);
   }

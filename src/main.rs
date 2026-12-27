@@ -1,6 +1,8 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod ai_models;
+#[cfg(any(target_os = "linux", windows))]
+mod ai_install;
 mod auth;
 mod config;
 mod donate;
@@ -8,8 +10,8 @@ mod dsp;
 mod engine;
 mod fonts;
 mod github_star;
-#[cfg(target_os = "linux")]
-mod linux_ai_voice;
+#[cfg(any(target_os = "linux", windows))]
+mod ai_voice;
 mod net;
 mod notifications;
 #[cfg(target_os = "linux")]
@@ -23,6 +25,32 @@ mod telemetry;
 mod update;
 mod voice;
 mod year_stats;
+
+#[cfg(any(target_os = "linux", windows))]
+fn install_directory_job(
+    source: &std::path::Path,
+    root: &std::path::Path,
+    progress: &ai_models::SharedProgress,
+) -> Result<ai_models::ModelManifest, String> {
+    match ai_models::install_model_dir(source, root) {
+        Err(_)
+            if !source.join("model.json").is_file()
+                && ai_models::find_raw_rvc_checkpoint(source).is_some() =>
+        {
+            ai_install::install_raw_rvc_folder(source, root, progress)
+        }
+        result => result,
+    }
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
+fn install_directory_job(
+    source: &std::path::Path,
+    root: &std::path::Path,
+    _progress: &ai_models::SharedProgress,
+) -> Result<ai_models::ModelManifest, String> {
+    ai_models::install_model_dir(source, root)
+}
 
 use chrono::Datelike;
 use config::{AppCfg, BindCfg, Config, MicCfg, SoundCfg};
@@ -1031,7 +1059,8 @@ struct App {
     ai_models: Vec<ai_models::ScannedModel>,
     ai_scan_rx: Option<Receiver<Vec<ai_models::ScannedModel>>>,
     ai_install_rx: Option<Receiver<Result<ai_models::ModelManifest, String>>>,
-    ai_pending_installs: VecDeque<std::path::PathBuf>,
+    ai_pending_installs: VecDeque<ai_models::InstallJob>,
+    ai_install_progress: ai_models::SharedProgress,
     ai_catalog: Vec<ai_models::CatalogModel>,
     ai_catalog_rx: Option<Receiver<Result<Vec<ai_models::CatalogModel>, String>>>,
     ai_catalog_started: bool,
@@ -1404,6 +1433,7 @@ impl App {
             ai_scan_rx: None,
             ai_install_rx: None,
             ai_pending_installs: VecDeque::new(),
+            ai_install_progress: ai_models::SharedProgress::default(),
             ai_catalog: Vec::new(),
             ai_catalog_rx: None,
             ai_catalog_started: false,
@@ -1449,7 +1479,8 @@ impl App {
             self.ai_message = match result {
                 Ok(model) => {
                     self.telemetry.record_counter("ai_models_installed", 1);
-                    format!("Модель «{}» установлена и проверена", model.name)
+                    self.activate_ai_model(&model);
+                    format!("Модель «{}» установлена и включена для ИИ-голоса", model.name)
                 }
                 Err(error) => error,
             };
@@ -1490,17 +1521,80 @@ impl App {
         }
     }
 
+    fn activate_ai_model(&mut self, model: &ai_models::ModelManifest) {
+        self.ai_selected_model = Some(model.id.clone());
+        self.cfg.ai_voice_model = model.id.clone();
+        let preset_id = self
+            .cfg
+            .ai_model_presets
+            .iter()
+            .find(|preset| preset.model_id == model.id)
+            .map(|preset| preset.id.clone())
+            .unwrap_or_else(|| format!("ai-{}-1", model.id));
+        if !self
+            .cfg
+            .ai_model_presets
+            .iter()
+            .any(|preset| preset.id == preset_id)
+        {
+            let recommended = self
+                .ai_catalog
+                .iter()
+                .find(|item| item.id == model.id)
+                .map(|item| item.recommended.clone())
+                .unwrap_or_default();
+            self.cfg.ai_model_presets.push(ai_models::ModelPreset {
+                id: preset_id.clone(),
+                model_id: model.id.clone(),
+                name: "По умолчанию".into(),
+                settings: ai_models::ModelSettings {
+                    pitch_shift: recommended.pitch_shift.clamp(-12.0, 12.0),
+                    rms_mix_rate: recommended.rms_mix_rate.clamp(0.0, 1.0),
+                    index_strength: recommended.index_rate.clamp(0.0, 1.0),
+                    ..Default::default()
+                },
+            });
+        }
+        self.ai_selected_preset = Some(preset_id.clone());
+        self.cfg.ai_voice_preset = preset_id;
+        self.cfg.ai_voice_enabled = true;
+    }
+
+    fn activate_ai_model_by_id(&mut self, id: &str) {
+        if let Some(model) = self.ai_models.iter().find_map(|model| {
+            model
+                .manifest
+                .as_ref()
+                .filter(|manifest| manifest.id == id)
+                .cloned()
+        }) {
+            self.activate_ai_model(&model);
+        }
+    }
+
     fn start_ai_model_install(&mut self, source: std::path::PathBuf) {
+        self.queue_ai_install(ai_models::InstallJob::Directory(source));
+    }
+
+    fn start_ai_catalog_install(&mut self, model: ai_models::CatalogModel) {
+        self.queue_ai_install(ai_models::InstallJob::Catalog(model));
+    }
+
+    fn start_ai_raw_folder_convert(&mut self, folder: std::path::PathBuf) {
+        self.queue_ai_install(ai_models::InstallJob::RawFolder(folder));
+    }
+
+    fn queue_ai_install(&mut self, job: ai_models::InstallJob) {
         if self
             .ai_pending_installs
             .iter()
-            .any(|pending| pending == &source)
+            .any(|pending| pending == &job)
         {
             return;
         }
-        self.ai_pending_installs.push_back(source);
+        self.ai_pending_installs.push_back(job);
         self.ai_message = if self.ai_pending_installs.len() == 1 {
-            "Проверяем пакет и устанавливаем в фоне…".into()
+            "Готовим установку в фоне…".into()
         } else {
             format!("В очереди на установку: {}", self.ai_pending_installs.len())
         };
@@ -1550,18 +1644,36 @@ impl App {
         if self.ai_install_rx.is_some() || self.ai_scan_rx.is_some() {
             return;
         }
-        let Some(source) = self.ai_pending_installs.pop_front() else {
+        let Some(job) = self.ai_pending_installs.pop_front() else {
             return;
         };
         let root = self.cfg.ai_models_path();
+        let progress = self.ai_install_progress.clone();
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let result = ai_models::install_model_dir(&source, &root);
+            let result = match job {
+                ai_models::InstallJob::Directory(source) => {
+                    install_directory_job(&source, &root, &progress)
+                }
+                #[cfg(any(target_os = "linux", windows))]
+                ai_models::InstallJob::Catalog(model) => {
+                    ai_install::install_catalog_model(&model, &root, &progress)
+                }
+                #[cfg(any(target_os = "linux", windows))]
+                ai_models::InstallJob::RawFolder(folder) => {
+                    ai_install::install_raw_rvc_folder(&folder, &root, &progress)
+                }
+                #[cfg(not(any(target_os = "linux", windows)))]
+                ai_models::InstallJob::Catalog(_) | ai_models::InstallJob::RawFolder(_) => {
+                    Err("Автоматическая установка и преобразование RVC доступны на Windows и Linux"
+                        .into())
+                }
+            };
             let _ = tx.send(result);
         });
         self.ai_install_rx = Some(rx);
         self.ai_message = if self.ai_pending_installs.is_empty() {
-            "Проверяем пакет и устанавливаем в фоне…".into()
+            "Готовим установку в фоне…".into()
         } else {
             format!(
                 "Устанавливаем пакет. В очереди ещё: {}",
@@ -1581,7 +1693,7 @@ impl App {
             || self.ai_install_rx.is_some()
             || !self.ai_pending_installs.is_empty();
         card(ui, "Локальные ИИ-модели", |ui| {
-            ui.label(RichText::new("ИИ-обработка RVC выполняется локально. На Linux используется Vulkan, а если он недоступен — CPU. Задержка будет заметной и зависит от видеокарты, процессора и модели.").color(pal().dim));
+            ui.label(RichText::new("ИИ-обработка RVC выполняется локально. Используется Vulkan, а если он недоступен — CPU. Задержка будет заметной и зависит от видеокарты, процессора и модели.").color(pal().dim));
             ui.label(RichText::new("Модель и микрофонный звук остаются на этом компьютере. Перед установкой проверяются состав пакета, размер и SHA-256 файлов. Скрипты установки не запускаются.").small().color(pal().dim));
             ui.add_space(6.0);
             ui.horizontal_wrapped(|ui| {
@@ -1639,7 +1751,7 @@ impl App {
                     .clicked()
                 {
                     if let Some(source) = rfd::FileDialog::new()
-                        .set_title("Выберите папку с совместимым RVC-пакетом")
+                        .set_title("Выберите папку с RVC-моделью (.pth) или готовым пакетом")
                         .pick_folder()
                     {
                         self.start_ai_model_install(source);
@@ -1655,7 +1767,7 @@ impl App {
                     self.start_ai_model_scan();
                 }
             });
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows))]
             {
                 let supported = self.ai_models.iter().any(|model| {
                     model.manifest.as_ref().is_some_and(|manifest| {
@@ -1676,10 +1788,10 @@ impl App {
                         .color(pal().accent_light),
                 );
             }
-            #[cfg(not(target_os = "linux"))]
+            #[cfg(not(any(target_os = "linux", windows)))]
             ui.label(
                 RichText::new(
-                    "Этот пакет модели пока подключается к Linux-движку RVC (Vulkan/CPU).",
+                    "ИИ-обработка RVC доступна в сборках для Windows и Linux.",
                 )
                 .small()
                 .color(pal().dim),
@@ -1687,7 +1799,30 @@ impl App {
             if self.ai_scan_rx.is_some() || self.ai_install_rx.is_some() {
                 ui.horizontal(|ui| {
                     ui.spinner();
-                    ui.label("Проверяем файлы и SHA-256 в фоне…");
+                    let text = if self.ai_install_rx.is_some() {
+                        self.ai_install_progress
+                            .lock()
+                            .ok()
+                            .map(|state| {
+                                if state.stage.is_empty() {
+                                    "Устанавливаем модель…".to_string()
+                                } else if state.total > 0 {
+                                    format!(
+                                        "{} {:.0}% ({:.1} / {:.0} МБ)",
+                                        state.stage,
+                                        state.downloaded as f64 * 100.0 / state.total as f64,
+                                        state.downloaded as f64 / 1_048_576.0,
+                                        state.total as f64 / 1_048_576.0
+                                    )
+                                } else {
+                                    state.stage.clone()
+                                }
+                            })
+                            .unwrap_or_else(|| "Устанавливаем модель…".into())
+                    } else {
+                        "Проверяем файлы и SHA-256 в фоне…".to_string()
+                    };
+                    ui.label(text);
                 });
             }
             if !self.ai_message.is_empty() {
@@ -1709,7 +1844,7 @@ impl App {
                 catalog_models.len()
             ),
             |ui| {
-                ui.label(RichText::new("Список автоматически синхронизируется с моделями из GitHub. Приложение показывает только проверенные опубликованные лицензии и SHA-256 файлов. Исходные .pth-файлы требуют ручной конвертации в пакет Voice Mixer.").small().color(pal().dim));
+                ui.label(RichText::new("Список автоматически синхронизируется с моделями из GitHub. Приложение показывает только проверенные опубликованные лицензии и SHA-256 файлов. Кнопка «Установить и включить» сама скачает исходную модель, проверит SHA-256, преобразует её в .bpk и включит ИИ-голос. Общие файлы HuBERT и RMVPE скачиваются один раз.").small().color(pal().dim));
                 ui.horizontal_wrapped(|ui| {
                     if ui
                         .add_enabled(!catalog_loading, egui::Button::new("Обновить каталог"))
@@ -1775,7 +1910,7 @@ impl App {
                         let compatibility = if model.compatibility.voice_mixer == "native-package" {
                             "Готовый пакет Voice Mixer"
                         } else {
-                            "Нужна конвертация в .bpk"
+                            "Конвертация RVC → .bpk выполняется автоматически"
                         };
                         ui.label(
                             RichText::new(format!(
@@ -1805,6 +1940,43 @@ impl App {
                             .small()
                             .color(pal().dim),
                         );
+                        let installed = self.ai_models.iter().any(|item| {
+                            item.manifest
+                                .as_ref()
+                                .is_some_and(|manifest| manifest.id == model.id)
+                        });
+                        if installed {
+                            let enabled = self.cfg.ai_voice_enabled
+                                && self.cfg.ai_voice_model == model.id;
+                            let label = if enabled {
+                                "Включена"
+                            } else {
+                                "Включить"
+                            };
+                            if ui
+                                .add_enabled(!enabled, egui::Button::new(label))
+                                .on_hover_text("Сразу выбрать модель и включить ИИ-голос")
+                                .clicked()
+                            {
+                                self.activate_ai_model_by_id(&model.id);
+                                self.ai_message = format!(
+                                    "Модель «{}» включена для ИИ-голоса",
+                                    model.name
+                                );
+                            }
+                        } else if model.compatibility.voice_mixer == "conversion-required" {
+                            let busy = self.ai_install_rx.is_some()
+                                || !self.ai_pending_installs.is_empty();
+                            if ui
+                                .add_enabled(!busy, egui::Button::new("Установить и включить"))
+                                .on_hover_text(
+                                    "Скачать модель, проверить SHA-256, преобразовать в .bpk и включить ИИ-голос",
+                                )
+                                .clicked()
+                            {
+                                self.start_ai_catalog_install(model.clone());
+                            }
+                        }
                     }
                     ui.separator();
                     ui.label(RichText::new("Проверка каталога подтверждает метаданные и целостность файлов, но не заменяет соблюдение лицензии и прав на исходный голос.").small().color(pal().dim));
@@ -1821,7 +1993,7 @@ impl App {
             .count();
         if self.ai_models.is_empty() {
             card(ui, "Установленные модели", |ui| {
-                ui.label("Моделей пока нет. Скачайте пакет со страницы автора, затем выберите его папку через «Выбрать папку модели…». Можно также распаковать её в каталог моделей и нажать «Проверить модели».");
+                ui.label("Моделей пока нет. Выберите модель в каталоге выше и нажмите «Установить и включить», либо перетащите в окно папку с исходной моделью .pth или готовый пакет. После загрузки и преобразования ИИ-голос включится сам.");
                 ui.label(
                     RichText::new(format!("Папка: {}", self.cfg.ai_models_path().display()))
                         .small()
@@ -1834,6 +2006,7 @@ impl App {
                 .iter()
                 .map(|model| {
                     (
+                        model.directory.clone(),
                         model
                             .directory
                             .file_name()
@@ -1848,6 +2021,7 @@ impl App {
                             )
                         }),
                         model.error.clone(),
+                        model.raw_checkpoint.clone(),
                     )
                 })
                 .collect::<Vec<_>>();
@@ -1855,31 +2029,31 @@ impl App {
                 ui,
                 &format!("Установленные модели · {installed} проверено"),
                 |ui| {
-                    for (directory, id, summary, error) in model_rows {
+                    for (path, directory, id, summary, error, raw_checkpoint) in model_rows {
                         ui.horizontal(|ui| {
                             if let (Some(id), Some(summary)) = (id, summary) {
                                 let selected = self.ai_selected_model.as_deref() == Some(&id);
                                 if ui.selectable_label(selected, summary).clicked() {
-                                    self.ai_selected_model = Some(id.clone());
-                                    self.cfg.ai_voice_model = id.clone();
-                                    self.cfg.ai_voice_enabled = false;
-                                    let preset = self
-                                        .cfg
-                                        .ai_model_presets
-                                        .iter()
-                                        .find(|preset| preset.model_id == id)
-                                        .map(|preset| preset.id.clone())
-                                        .unwrap_or_else(|| format!("ai-{id}-1"));
-                                    if !self.cfg.ai_model_presets.iter().any(|p| p.id == preset) {
-                                        self.cfg.ai_model_presets.push(ai_models::ModelPreset {
-                                            id: preset.clone(),
-                                            model_id: id,
-                                            name: "По умолчанию".into(),
-                                            ..Default::default()
-                                        });
-                                    }
-                                    self.ai_selected_preset = Some(preset.clone());
-                                    self.cfg.ai_voice_preset = preset;
+                                    self.activate_ai_model_by_id(&id);
+                                    self.ai_message = "Модель выбрана, ИИ-голос включён".into();
+                                }
+                            } else if let Some(checkpoint) = raw_checkpoint {
+                                ui.colored_label(
+                                    pal().accent_light,
+                                    format!("{directory}: найдена исходная RVC-модель"),
+                                );
+                                if ui
+                                    .add_enabled(
+                                        !ai_busy,
+                                        egui::Button::new("Преобразовать и включить"),
+                                    )
+                                    .on_hover_text(format!(
+                                        "Исходная модель: {}. Приложение само преобразует её в пакет Voice Mixer, скачает общие файлы при необходимости и включит ИИ-голос.",
+                                        checkpoint.display()
+                                    ))
+                                    .clicked()
+                                {
+                                    self.start_ai_raw_folder_convert(path.clone());
                                 }
                             } else {
                                 ui.colored_label(
@@ -2083,7 +2257,7 @@ impl App {
         }
 
         card(ui, "Ручная установка", |ui| {
-            ui.label("Linux-пакет RVC содержит model.json, generator.bpk, generator.json, hubert_v2.bpk и rmvpe.bpk. Укажите их точный размер и SHA-256 в model.json. Выберите папку пакета через «Выбрать папку модели…». Приложение перепроверит файлы и установит пакет без запуска скриптов.");
+            ui.label("RVC-пакет содержит model.json, generator.bpk и generator.json. Общие файлы HuBERT и RMVPE хранятся один раз в папке моделей и скачиваются автоматически. Готовый пакет можно выбрать через «Выбрать папку модели…» или перетащить в окно. Приложение перепроверит файлы и установит пакет без запуска скриптов.");
             ui.hyperlink_to(
                 "Открыть папку моделей",
                 format!(
@@ -2095,7 +2269,7 @@ impl App {
                         .replace('\\', "/")
                 ),
             );
-            ui.label(RichText::new("На Linux зависимости HuBERT и RMVPE должны входить в пакет модели. Первая загрузка RVC-модели может занять несколько секунд. При отставании обработки приложение сохраняет увеличенную задержку и отбрасывает самые старые блоки, чтобы не смешивать сухой микрофон с ИИ-голосом.").small().color(pal().dim));
+            ui.label(RichText::new("Первая загрузка RVC-модели может занять несколько секунд. При отставании обработки приложение сохраняет увеличенную задержку и отбрасывает самые старые блоки, чтобы не смешивать сухой микрофон с ИИ-голосом.").small().color(pal().dim));
         });
     }
 
@@ -4845,6 +5019,22 @@ impl eframe::App for App {
                     self.ai_voice_tab = true;
                     continue;
                 }
+                if p.is_dir() && ai_models::find_raw_rvc_checkpoint(&p).is_some() {
+                    self.start_ai_raw_folder_convert(p.clone());
+                    self.tab = Tab::Voices;
+                    self.ai_voice_tab = true;
+                    continue;
+                }
+                let is_raw_checkpoint = p.is_file()
+                    && p.file_name()
+                        .map(|name| name.to_string_lossy().to_ascii_lowercase().ends_with(".pth"))
+                        .unwrap_or(false);
+                if is_raw_checkpoint {
+                    self.start_ai_raw_folder_convert(p.clone());
+                    self.tab = Tab::Voices;
+                    self.ai_voice_tab = true;
+                    continue;
+                }
                 let path = p.to_string_lossy().to_string();
                 if add_sound(&mut self.cfg, &path) {
                     self.shared.pad.preload(&path);
@@ -4852,7 +5042,7 @@ impl eframe::App for App {
                     self.tab = Tab::Pad;
                 } else if p.is_dir() {
                     self.ai_message =
-                        "В перетащенной папке не найден model.json. Распакуйте пакет модели и повторите."
+                        "В перетащенной папке не найден ни model.json, ни исходная модель .pth."
                             .into();
                     self.tab = Tab::Voices;
                     self.ai_voice_tab = true;

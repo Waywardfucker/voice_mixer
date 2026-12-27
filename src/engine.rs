@@ -72,8 +72,9 @@ impl VoiceUsageClock {
 
 /// Запас на джиттер, одинаковый для всех источников (относительная задержка не меняется).
 const JITTER_MS: f32 = 20.0;
-/// Максимум накопленного звука в буфере источника (в сэмплах, ~2 с при 48 кГц стерео).
-const MAX_BUF_SAMPLES: usize = 192_000;
+/// Максимум накопленного звука в буфере источника
+/// (~4 с при 48 кГц стерео или ~2 с при 96 кГц).
+const MAX_BUF_SAMPLES: usize = 384_000;
 
 // ───────────────────────────── Источник ─────────────────────────────
 
@@ -96,9 +97,9 @@ pub struct Source {
     ai_voice: Mutex<Option<crate::ai_models::AiVoiceConfig>>,
     ai_voice_ver: AtomicU64,
     /// RVC-модель загружена и готова принимать звук из микрофонного callback.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     ai_ready: AtomicBool,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     ai_status: Mutex<String>,
     /// Текущее сжатие компрессора, дБ (биты f32)
     comp_gr: AtomicU32,
@@ -122,9 +123,9 @@ impl Source {
             voice_ver: AtomicU64::new(0),
             ai_voice: Mutex::new(None),
             ai_voice_ver: AtomicU64::new(0),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows))]
             ai_ready: AtomicBool::new(false),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows))]
             ai_status: Mutex::new("ИИ-голос выключен".into()),
             comp_gr: AtomicU32::new(0),
             vad: AtomicU32::new(0),
@@ -156,7 +157,7 @@ impl Source {
         if *cur != v {
             *cur = v;
             self.ai_voice_ver.fetch_add(1, Relaxed);
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows))]
             {
                 *self.ai_status.lock().unwrap() = if cur.is_some() {
                     "ИИ-голос запускается".into()
@@ -171,27 +172,27 @@ impl Source {
         self.ai_voice.lock().unwrap().clone()
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     pub(crate) fn ai_voice_revision(&self) -> u64 {
         self.ai_voice_ver.load(Relaxed)
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     pub(crate) fn ai_ready(&self) -> bool {
         self.ai_ready.load(Relaxed)
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     pub(crate) fn set_ai_ready(&self, ready: bool) {
         self.ai_ready.store(ready, Relaxed);
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     pub fn ai_status(&self) -> String {
         self.ai_status.lock().unwrap().clone()
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     pub(crate) fn set_ai_status(&self, status: impl Into<String>) {
         *self.ai_status.lock().unwrap() = status.into();
     }
@@ -251,6 +252,11 @@ impl Source {
         let target = ((delay + JITTER_MS) * rate as f32 / 1000.0) as usize * 2;
         let mut b = self.buf.lock().unwrap();
         let mut pk = 0.0f32;
+        // ИИ-голос приходит готовыми секундными блоками, поэтому для него
+        // нужен запас побольше. Иначе первый же блок почти целиком
+        // отбрасывался бы порогом в 250 мс и голос звучал обрывками.
+        let ai_only = self.ai_ready();
+        let hard_ms = if ai_only { 1800.0 } else { 250.0 };
 
         if !self.primed.load(Relaxed) && b.len() >= target {
             self.primed.store(true, Relaxed);
@@ -258,7 +264,7 @@ impl Source {
         }
         if self.primed.load(Relaxed) {
             // Накопилось слишком много (например, после паузы): отбрасываем лишнее разом. Редкий случай.
-            let hard = target + (250.0 * rate as f32 / 1000.0) as usize * 2;
+            let hard = target + (hard_ms * rate as f32 / 1000.0) as usize * 2;
             if b.len() > hard {
                 let mut drop = b.len() - target;
                 drop -= drop % 2;
@@ -268,7 +274,11 @@ impl Source {
             // Дрейф часов: читаем чуть быстрее или медленнее (до ±1 %), чтобы буфер плавно держался у цели.
             let frames = out.len() / 2;
             let mut phase = f32::from_bits(self.phase.load(Relaxed));
-            let ratio = drift_ratio(b.len(), target, rate);
+            let ratio = if ai_only {
+                1.0
+            } else {
+                drift_ratio(b.len(), target, rate)
+            };
             let ok = read_adaptive(&mut b, frames, ratio, &mut phase, |k, l, r| {
                 let (l, r) = (l * vol, r * vol);
                 out[2 * k] += l;
@@ -783,8 +793,8 @@ where
     let mut voice_ver_seen = src.voice_ver.load(Relaxed);
     let mut ai_voice_ver_seen = src.ai_voice_ver.load(Relaxed);
     let mut ai_voice = src.ai_voice_config();
-    #[cfg(target_os = "linux")]
-    let ai_tx = crate::linux_ai_voice::spawn_worker(src.clone(), out_rate);
+    #[cfg(any(target_os = "linux", windows))]
+    let ai_tx = crate::ai_voice::spawn_worker(src.clone(), out_rate);
     let mut voice_on = false;
     let mut voice_usage = VoiceUsageClock::default();
     if let Some(v) = src.voice.lock().unwrap().as_ref() {
@@ -834,7 +844,7 @@ where
             if av != ai_voice_ver_seen {
                 ai_voice_ver_seen = av;
                 ai_voice = src.ai_voice_config();
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", windows))]
                 if ai_voice.is_none() {
                     ai_tx.disable(av);
                 }
@@ -904,7 +914,7 @@ where
             dsp.post(&mut proc);
             src.comp_gr.store(dsp.gr_db.to_bits(), Relaxed);
             if let Some(_config) = ai_voice.as_ref() {
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", windows))]
                 {
                     if src.ai_ready() {
                         ai_tx.push(ai_voice_ver_seen, _config.clone(), &proc);

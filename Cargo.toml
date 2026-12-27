@@ -4,6 +4,8 @@ version = "0.10.0"
 edition = "2021"
 
 [dependencies]
+# Включает fusion для burn/wgpu внутри maolan-vocal: это заметно ускоряет RVC.
+burn = { version = "0.22.1", default-features = false, features = ["std", "wgpu", "fusion"] }
 eframe = "0.29"
 egui_commonmark = { version = "0.18", default-features = false, features = ["pulldown_cmark", "load-images"] }
 cpal = "=0.15.3"
@@ -30,6 +32,7 @@ winreg = "0.52"
 native-tls = "0.2"
 keyring = { version = "3", default-features = false, features = ["windows-native"] }
 ureq = { version = "2", default-features = false, features = ["tls", "native-tls"] }
+maolan-vocal = "0.0.6"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 pipewire = "0.10.1"
@@ -48,3 +51,4 @@ strip = true
 # the upstream VariantStrIter soundness fix until the GTK 3 bindings can update.
 [patch.crates-io]
 glib = { path = "vendor/glib" }
+maolan-vocal = { path = "vendor/maolan-vocal" }

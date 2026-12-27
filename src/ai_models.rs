@@ -24,6 +24,10 @@ pub struct ModelManifest {
 
 pub const ENGINE_LEGACY_ONNX: &str = "onnx-rvc-v1";
 pub const ENGINE_MAOLAN_RVC: &str = "maolan-rvc-v1";
+pub const SHARED_RVC_DIR: &str = ".rvc-shared";
+pub const SHARED_HUBERT_FILE: &str = "hubert_v2.bpk";
+pub const SHARED_RMVPE_FILE: &str = "rmvpe.bpk";
+pub const DOWNLOAD_TEMP_DIR: &str = ".downloads";
 pub const OFFICIAL_CATALOG_URL: &str =
     "https://raw.githubusercontent.com/Waywardfucker/voice_mixer/main/models/catalog.json";
 pub const CATALOG_PAGE_URL: &str = "https://github.com/Waywardfucker/voice_mixer/tree/main/models";
@@ -49,6 +53,17 @@ pub struct CatalogModel {
     pub authors: Vec<CatalogAuthor>,
     #[serde(default)]
     pub artifacts: Vec<CatalogArtifact>,
+    #[serde(default)]
+    pub recommended: CatalogRecommended,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default)]
+pub struct CatalogRecommended {
+    pub pitch_shift: f32,
+    pub index_rate: f32,
+    pub rms_mix_rate: f32,
+    pub f0_method: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -267,6 +282,24 @@ pub struct ScannedModel {
     pub directory: PathBuf,
     pub manifest: Option<ModelManifest>,
     pub error: Option<String>,
+    /// Исходный RVC-чекпойнт (*.pth), найденный в папке без model.json.
+    pub raw_checkpoint: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct InstallProgress {
+    pub stage: String,
+    pub downloaded: u64,
+    pub total: u64,
+}
+
+pub type SharedProgress = std::sync::Arc<std::sync::Mutex<InstallProgress>>;
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum InstallJob {
+    Directory(PathBuf),
+    Catalog(CatalogModel),
+    RawFolder(PathBuf),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -277,7 +310,17 @@ pub struct AiVoiceConfig {
     pub rms_mix_rate: f32,
 }
 
+#[cfg(test)]
 pub fn validate_model_dir(directory: &Path) -> Result<ModelManifest, String> {
+    validate_model_dir_with_companions(directory, None)
+}
+
+/// Проверяет пакет модели. Для движка maolan-rvc-v1 допускает хранение
+/// HuBERT и RMVPE в общем каталоге, если они не входят в сам пакет.
+pub fn validate_model_dir_with_companions(
+    directory: &Path,
+    shared: Option<&Path>,
+) -> Result<ModelManifest, String> {
     let dir_meta = fs::symlink_metadata(directory).map_err(|e| e.to_string())?;
     if !dir_meta.is_dir() || dir_meta.file_type().is_symlink() {
         return Err("Папка модели должна быть обычным каталогом".into());
@@ -303,7 +346,7 @@ pub fn validate_model_dir(directory: &Path) -> Result<ModelManifest, String> {
     if manifest.version.trim().is_empty() || manifest.license.trim().is_empty() {
         return Err("Укажите версию модели и её лицензию".into());
     }
-    if !manifest.source.starts_with("https://") {
+    if !(manifest.source.starts_with("https://") || manifest.source == "local") {
         return Err("Источник модели должен быть HTTPS-ссылкой".into());
     }
     if manifest.files.is_empty() || manifest.files.len() > 32 {
@@ -347,10 +390,24 @@ pub fn validate_model_dir(directory: &Path) -> Result<ModelManifest, String> {
     }
     match manifest.engine.as_str() {
         ENGINE_LEGACY_ONNX if has_onnx => {}
-        ENGINE_MAOLAN_RVC if has_generator && has_hubert && has_rmvpe => {
+        ENGINE_MAOLAN_RVC if has_generator => {
             if !seen.contains("generator.json") {
                 return Err(
                     "В RVC-пакете отсутствует generator.json с конфигурацией модели".into(),
+                );
+            }
+            let has_shared = |name: &str| {
+                shared.is_some_and(|dir| {
+                    fs::symlink_metadata(dir.join(name))
+                        .is_ok_and(|meta| meta.is_file() && !meta.file_type().is_symlink())
+                })
+            };
+            if !(has_hubert || has_shared(SHARED_HUBERT_FILE))
+                || !(has_rmvpe || has_shared(SHARED_RMVPE_FILE))
+            {
+                return Err(
+                    "RVC-пакету нужны generator.bpk, generator.json, hubert_v2.bpk и rmvpe.bpk"
+                        .into(),
                 );
             }
         }
@@ -358,40 +415,50 @@ pub fn validate_model_dir(directory: &Path) -> Result<ModelManifest, String> {
             return Err("В ONNX-пакете должен быть файл .onnx".into());
         }
         ENGINE_MAOLAN_RVC => {
-            return Err(
-                "Linux RVC-пакету нужны generator.bpk, generator.json, hubert_v2.bpk и rmvpe.bpk"
-                    .into(),
-            );
+            return Err("RVC-пакету нужен файл generator.bpk".into());
         }
         _ => return Err("Формат движка модели не поддерживается".into()),
     }
     Ok(manifest)
 }
 
+pub fn shared_rvc_dir(root: &Path) -> PathBuf {
+    root.join(SHARED_RVC_DIR)
+}
+
 pub fn scan_installed(root: &Path) -> Vec<ScannedModel> {
     let Ok(entries) = fs::read_dir(root) else {
         return Vec::new();
     };
+    let shared = shared_rvc_dir(root);
     let mut models = entries
         .filter_map(Result::ok)
         .filter(|entry| {
-            entry
-                .file_type()
-                .is_ok_and(|kind| kind.is_dir() && !kind.is_symlink())
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            !name.starts_with('.')
+                && entry
+                    .file_type()
+                    .is_ok_and(|kind| kind.is_dir() && !kind.is_symlink())
         })
         .map(|entry| {
             let directory = entry.path();
-            match validate_model_dir(&directory) {
+            match validate_model_dir_with_companions(&directory, Some(&shared)) {
                 Ok(manifest) => ScannedModel {
                     directory,
                     manifest: Some(manifest),
                     error: None,
+                    raw_checkpoint: None,
                 },
-                Err(error) => ScannedModel {
-                    directory,
-                    manifest: None,
-                    error: Some(error),
-                },
+                Err(error) => {
+                    let raw_checkpoint = find_raw_rvc_checkpoint(&directory);
+                    ScannedModel {
+                        directory,
+                        manifest: None,
+                        error: Some(error),
+                        raw_checkpoint,
+                    }
+                }
             }
         })
         .collect::<Vec<_>>();
@@ -416,7 +483,8 @@ pub fn scan_installed(root: &Path) -> Vec<ScannedModel> {
 }
 
 pub fn install_model_dir(source: &Path, root: &Path) -> Result<ModelManifest, String> {
-    let manifest = validate_model_dir(source)?;
+    let shared = shared_rvc_dir(root);
+    let manifest = validate_model_dir_with_companions(source, Some(&shared))?;
     fs::create_dir_all(root).map_err(|e| format!("Не удалось создать папку моделей: {e}"))?;
     let target = root.join(&manifest.id);
     if fs::symlink_metadata(&target).is_ok() {
@@ -442,7 +510,7 @@ pub fn install_model_dir(source: &Path, root: &Path) -> Result<ModelManifest, St
             fs::copy(source.join(&artifact.path), staging.join(&artifact.path))
                 .map_err(|e| format!("Не удалось скопировать {}: {e}", artifact.path))?;
         }
-        let installed_manifest = validate_model_dir(&staging)?;
+        let installed_manifest = validate_model_dir_with_companions(&staging, Some(&shared))?;
         if fs::symlink_metadata(&target).is_ok() {
             return Err(format!("Модель {} уже установлена", manifest.id));
         }
@@ -454,6 +522,128 @@ pub fn install_model_dir(source: &Path, root: &Path) -> Result<ModelManifest, St
         let _ = fs::remove_dir_all(&staging);
     }
     result
+}
+
+/// Ищет исходный RVC-чекпойнт (*.pth) в папке, не содержащей model.json.
+/// Поиск ограничен двумя уровнями вложенности и не следует по символическим ссылкам.
+pub fn find_raw_rvc_checkpoint(directory: &Path) -> Option<PathBuf> {
+    fn walk(directory: &Path, depth: usize, visited: &mut usize) -> Option<PathBuf> {
+        if *visited >= 64 || depth > 2 {
+            return None;
+        }
+        let entries = fs::read_dir(directory).ok()?;
+        *visited += 1;
+        let mut best: Option<(u64, PathBuf)> = None;
+        let mut subdirs = Vec::new();
+        for entry in entries.filter_map(Result::ok) {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with('.') {
+                continue;
+            }
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_symlink() {
+                continue;
+            }
+            let path = entry.path();
+            if kind.is_file() {
+                if name.to_ascii_lowercase().ends_with(".pth") {
+                    let Ok(meta) = entry.metadata() else {
+                        continue;
+                    };
+                    if meta.len() >= 1_000_000
+                        && best.as_ref().is_none_or(|(size, _)| meta.len() > *size)
+                    {
+                        best = Some((meta.len(), path));
+                    }
+                }
+            } else if kind.is_dir() && depth < 2 {
+                subdirs.push(path);
+            }
+        }
+        if let Some((_, path)) = best {
+            return Some(path);
+        }
+        subdirs.sort();
+        for subdir in subdirs.into_iter().take(16) {
+            if let Some(found) = walk(&subdir, depth + 1, visited) {
+                return Some(found);
+            }
+        }
+        None
+    }
+    let mut visited = 0;
+    walk(directory, 0, &mut visited)
+}
+
+/// Создаёт model.json для уже подготовленных файлов пакета.
+pub fn write_model_manifest(
+    directory: &Path,
+    engine: &str,
+    id: &str,
+    name: &str,
+    version: &str,
+    license: &str,
+    source: &str,
+    files: &[&str],
+) -> Result<ModelManifest, String> {
+    let mut entries = Vec::with_capacity(files.len());
+    for file in files {
+        let path = directory.join(file);
+        let metadata =
+            fs::symlink_metadata(&path).map_err(|_| format!("Не найден файл модели {file}"))?;
+        if !metadata.is_file() || metadata.file_type().is_symlink() {
+            return Err(format!("{file} должен быть обычным файлом"));
+        }
+        entries.push(ModelFile {
+            path: (*file).to_string(),
+            size: metadata.len(),
+            sha256: file_sha256(&path)
+                .map_err(|error| format!("Не удалось проверить {file}: {error}"))?,
+        });
+    }
+    let manifest = ModelManifest {
+        format_version: 1,
+        engine: engine.to_string(),
+        id: id.to_string(),
+        name: name.to_string(),
+        version: version.to_string(),
+        license: license.to_string(),
+        source: source.to_string(),
+        files: entries,
+    };
+    let mut json = serde_json::to_string_pretty(&manifest)
+        .map_err(|error| format!("Не удалось сохранить model.json: {error}"))?;
+    json.push('\n');
+    fs::write(directory.join("model.json"), json)
+        .map_err(|error| format!("Не удалось записать model.json: {error}"))?;
+    Ok(manifest)
+}
+
+/// Преобразует произвольное имя папки в допустимый ID модели.
+pub fn make_model_id(raw: &str) -> String {
+    let mut id = String::new();
+    let mut last_dash = true;
+    for character in raw.chars().flat_map(char::to_lowercase) {
+        if id.len() >= 48 {
+            break;
+        }
+        if character.is_ascii_lowercase() || character.is_ascii_digit() {
+            id.push(character);
+            last_dash = false;
+        } else if !last_dash {
+            id.push('-');
+            last_dash = true;
+        }
+    }
+    let id = id.trim_matches('-').to_string();
+    if !id.is_empty() && valid_id(&id) {
+        return id;
+    }
+    let digest = format!("{:x}", Sha256::digest(raw.as_bytes()));
+    format!("rvc-{}", &digest[..8])
 }
 
 /// Находит распакованные пакеты моделей в перетащенной папке или файле.
@@ -895,5 +1085,71 @@ mod tests {
         let url = format!("{OFFICIAL_CATALOG_URL}?t={}", 1_797_000_000_123_u128);
         assert!(url.starts_with("https://raw.githubusercontent.com/"));
         assert!(url.ends_with("?t=1797000000123"));
+    }
+
+    fn write_rvc_package(folder: &Path) {
+        fs::create_dir_all(folder).unwrap();
+        fs::write(folder.join("generator.bpk"), b"generator").unwrap();
+        fs::write(folder.join("generator.json"), b"{}").unwrap();
+        let manifest = write_model_manifest(
+            folder,
+            ENGINE_MAOLAN_RVC,
+            "sample-rvc",
+            "Sample RVC",
+            "1.0.0",
+            "MIT",
+            "https://github.com/example/sample-rvc/releases/tag/v1.0.0",
+            &["generator.bpk", "generator.json"],
+        )
+        .unwrap();
+        assert_eq!(manifest.files.len(), 2);
+    }
+
+    #[test]
+    fn rvc_package_uses_shared_hubert_and_rmvpe_when_missing_inside_model() {
+        let root = temporary_dir("rvc-shared");
+        let shared = shared_rvc_dir(&root);
+        fs::create_dir_all(&shared).unwrap();
+        fs::write(shared.join(SHARED_HUBERT_FILE), b"hubert").unwrap();
+        fs::write(shared.join(SHARED_RMVPE_FILE), b"rmvpe").unwrap();
+        let model = root.join("sample-rvc");
+        write_rvc_package(&model);
+        let manifest = validate_model_dir_with_companions(&model, Some(&shared)).unwrap();
+        assert_eq!(manifest.engine, ENGINE_MAOLAN_RVC);
+        assert!(validate_model_dir(&model).is_err());
+        let scanned = scan_installed(&root);
+        assert!(scanned.iter().any(|item| item.manifest.is_some()));
+        assert!(!scanned
+            .iter()
+            .any(|item| item.directory.ends_with(SHARED_RVC_DIR)));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn detects_raw_rvc_checkpoints_inside_model_folders() {
+        let root = temporary_dir("raw-rvc");
+        let nested = root.join("lil_uzi_vert_37K_1000").join("nested");
+        fs::create_dir_all(&nested).unwrap();
+        fs::write(nested.join("uzi.pth"), vec![0u8; 1_100_000]).unwrap();
+        fs::write(nested.join("small.pth"), b"tiny").unwrap();
+        fs::write(nested.join("added.index"), b"index").unwrap();
+        let found = find_raw_rvc_checkpoint(&root.join("lil_uzi_vert_37K_1000")).unwrap();
+        assert_eq!(found.file_name().unwrap(), "uzi.pth");
+        let scanned = scan_installed(&root);
+        assert_eq!(scanned.len(), 1);
+        assert!(scanned[0].raw_checkpoint.is_some());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn makes_safe_model_ids_from_folder_names() {
+        assert_eq!(make_model_id("RVCShawnMendes350"), "rvcshawnmendes350");
+        assert_eq!(
+            make_model_id("lil_uzi_vert_37K_1000"),
+            "lil-uzi-vert-37k-1000"
+        );
+        assert!(make_model_id("Голос").starts_with("rvc-"));
+        assert!(make_model_id("...").starts_with("rvc-"));
+        assert!(valid_id(&make_model_id("Some Model!")));
     }
 }

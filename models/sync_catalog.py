@@ -255,7 +255,7 @@ def build_entry(definition: dict[str, Any], api: Callable[[str], Any]) -> dict[s
         "compatibility": {
             "voice_mixer": compatibility,
             "status": "upstream-rvc",
-            "manual_install": compatibility == "conversion-required",
+            "manual_install": False,
         },
         "license": {
             "spdx": spdx,
@@ -320,7 +320,7 @@ def compact_size(size: int) -> str:
 def compatibility_label(entry: dict[str, Any]) -> str:
     if entry["compatibility"]["voice_mixer"] == "native-package":
         return "Готовый пакет Voice Mixer"
-    return "Нужна конвертация в `.bpk`"
+    return "Автоматическая конвертация в `.bpk`"
 
 
 def render_readme(models: list[dict[str, Any]]) -> str:
@@ -381,9 +381,9 @@ def render_readme(models: list[dict[str, Any]]) -> str:
         lines.append("")
     lines.extend(
         [
-            "Для моделей с пометкой «Нужна конвертация» скачайте веса только с указанной страницы релиза и "
-            "соберите пакет `maolan-rvc-v1` по инструкции выше. Автоматическая загрузка исходных `.pth` в Voice Mixer "
-            "не выполняется, потому что они не являются готовым пакетом приложения.",
+            "Модели с пометкой «Автоматическая конвертация» можно установить прямо из каталога в приложении: "
+            "кнопка «Установить и включить» скачает веса из релиза автора, проверит SHA-256, преобразует их "
+            "в формат Voice Mixer и сразу включит ИИ-голос. Веса не копируются в репозиторий Voice Mixer.",
             "",
             README_END,
         ]

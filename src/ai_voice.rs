@@ -1,4 +1,4 @@
-//! Linux backend for local RVC voice conversion.
+//! Local RVC voice conversion backend for Linux and Windows.
 //!
 //! Inference runs in a dedicated thread, away from the CPAL callback. Audio is
 //! converted in one-second windows, so this mode adds noticeable latency.
@@ -13,7 +13,8 @@ use crate::engine::{Resampler, Source};
 use crate::voice::VoiceFx;
 use maolan_vocal::{BackendChoice, RvcConfig, RvcPipeline};
 use std::collections::VecDeque;
-use std::path::PathBuf;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -26,6 +27,54 @@ const MAX_PENDING_SAMPLES: usize = 48_000 * 2 * 30;
 const DROP_SAMPLES: usize = 48_000 * 2;
 const CROSSFADE_SAMPLES: usize = 960;
 const LOAD_RETRY_INTERVAL: Duration = Duration::from_secs(10);
+const MAX_LOG_BYTES: u64 = 1024 * 1024;
+
+fn ai_log_path() -> PathBuf {
+    #[cfg(windows)]
+    let base = std::env::var_os("APPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+
+    #[cfg(target_os = "linux")]
+    let base = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
+        .unwrap_or_else(|| PathBuf::from("."));
+
+    #[cfg(not(any(windows, target_os = "linux")))]
+    let base = PathBuf::from(".");
+
+    base.join("VoiceMixer").join("ai-voice.log")
+}
+
+/// Пишет диагностику ИИ-голоса рядом с конфигом: выбор ускорителя,
+/// ошибки загрузки и время обработки каждого блока.
+fn ai_log(message: impl AsRef<str>) {
+    let path = ai_log_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if std::fs::metadata(&path).is_ok_and(|meta| meta.len() > MAX_LOG_BYTES) {
+        let _ = std::fs::write(&path, b"");
+    }
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+    {
+        let timestamp = chrono::Local::now().format("%Y-%m-%d %H:%M:%S%.3f");
+        let _ = writeln!(file, "[{timestamp}] {}", message.as_ref());
+    }
+}
+
+fn short_reason(reason: &str) -> String {
+    let single_line = reason.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut short: String = single_line.chars().take(180).collect();
+    if single_line.chars().count() > 180 {
+        short.push('…');
+    }
+    short
+}
 
 struct QueueState {
     stereo: VecDeque<f32>,
@@ -106,6 +155,24 @@ impl AiQueue {
         let mut state = self.state.lock().unwrap();
         state.stereo.clear();
         state.dropped_batches = 0;
+    }
+
+    fn pending_frames(&self) -> usize {
+        self.state.lock().unwrap().stereo.len() / 2
+    }
+
+    /// После догоняющей обработки оставляет в очереди только самый свежий
+    /// блок, чтобы задержка не копилась и буфер воспроизведения не переполнялся.
+    fn trim_to_latest(&self, max_frames: usize) {
+        let mut state = self.state.lock().unwrap();
+        let max_samples = max_frames * 2;
+        let len = state.stereo.len();
+        if len > max_samples {
+            let mut drop = len - max_samples;
+            drop += drop & 1;
+            state.stereo.drain(..drop.min(len));
+            state.dropped_batches = state.dropped_batches.saturating_add(1);
+        }
     }
 
     fn close(&self) {
@@ -210,18 +277,29 @@ pub(crate) fn spawn_worker(source: Arc<Source>, output_rate: u32) -> AiSender {
     thread::Builder::new()
         .name("voice-mixer-rvc".into())
         .spawn(move || worker_loop(worker_queue, source, output_rate))
-        .expect("failed to start Linux AI voice worker");
+        .expect("failed to start AI voice worker");
     AiSender { queue }
 }
 
 struct LoadState {
     pipeline: Option<RvcPipeline>,
     backend: &'static str,
+    fallback_reason: Option<String>,
     target: Option<(PathBuf, usize)>,
     last_attempt: Option<Instant>,
 }
 
 impl LoadState {
+    fn status(&self, suffix: &str) -> String {
+        match &self.fallback_reason {
+            Some(reason) => format!(
+                "ИИ-голос работает на {} · Vulkan недоступен ({reason}) · {suffix}",
+                self.backend
+            ),
+            None => format!("ИИ-голос работает на {} · {suffix}", self.backend),
+        }
+    }
+
     fn is_loaded_for(&self, config: &AiVoiceConfig) -> bool {
         self.pipeline.is_some()
             && self.target.as_ref() == Some(&(config.model_dir.clone(), config.speaker_id))
@@ -248,7 +326,11 @@ impl LoadState {
         source.set_ai_ready(false);
         source.set_ai_status("Загружаем RVC-модель…");
         match load_pipeline(config) {
-            Ok((next, backend)) => {
+            Ok(LoadedPipeline {
+                pipeline: next,
+                backend,
+                fallback_reason,
+            }) => {
                 if source.ai_voice_revision() != revision {
                     // Settings changed while the model was loading. Try again
                     // immediately for the new settings instead of waiting for
@@ -259,13 +341,12 @@ impl LoadState {
                 }
                 self.pipeline = Some(next);
                 self.backend = backend;
-                source.set_ai_status(format!(
-                    "ИИ-голос работает на {} · задержка увеличена",
-                    self.backend
-                ));
+                self.fallback_reason = fallback_reason;
+                source.set_ai_status(self.status("задержка увеличена"));
                 true
             }
             Err(error) => {
+                self.fallback_reason = None;
                 source.set_ai_status(format!("ИИ-модель не загружена: {error}"));
                 false
             }
@@ -279,6 +360,7 @@ fn worker_loop(queue: Arc<AiQueue>, source: Arc<Source>, output_rate: u32) {
     let mut load = LoadState {
         pipeline: None,
         backend: "CPU",
+        fallback_reason: None,
         target: None,
         last_attempt: None,
     };
@@ -306,6 +388,7 @@ fn worker_loop(queue: Arc<AiQueue>, source: Arc<Source>, output_rate: u32) {
             QueueEvent::Disabled => {
                 source.set_ai_ready(false);
                 load.pipeline = None;
+                load.fallback_reason = None;
                 load.target = None;
                 load.last_attempt = None;
                 active_revision = seen_revision;
@@ -377,11 +460,22 @@ fn worker_loop(queue: Arc<AiQueue>, source: Arc<Source>, output_rate: u32) {
                         .chunks_exact(2)
                         .map(|frame| (frame[0] + frame[1]) * 0.5),
                 );
+                let input_rms = rms_level(&mono);
+                let convert_started = Instant::now();
+                let infer_started = Instant::now();
                 let result = load
                     .pipeline
                     .as_ref()
                     .expect("pipeline checked above")
                     .infer(&mono, 48_000);
+                ai_log(format!(
+                    "batch backend={} samples={} infer={:.2}s dropped={} in_rms={:.4}",
+                    load.backend,
+                    mono.len(),
+                    infer_started.elapsed().as_secs_f64(),
+                    dropped,
+                    input_rms
+                ));
                 if source.ai_voice_revision() != revision {
                     // The user changed the model or preset while inference was running.
                     continue;
@@ -390,17 +484,16 @@ fn worker_loop(queue: Arc<AiQueue>, source: Arc<Source>, output_rate: u32) {
                     Ok(mut converted) => {
                         if dropped > 0 {
                             previous_tail = None;
-                            source.set_ai_status(format!(
-                                "ИИ-голос работает на {} · очередь отстаёт, старые блоки пропущены",
-                                load.backend
-                            ));
+                            source.set_ai_status(load.status("очередь отстаёт, старые блоки пропущены"));
                         } else {
-                            source.set_ai_status(format!(
-                                "ИИ-голос работает на {} · задержка увеличена",
-                                load.backend
-                            ));
+                            source.set_ai_status(load.status("задержка увеличена"));
                         }
                         apply_rms_match(&mono, &mut converted, config.rms_mix_rate);
+                        ai_log(format!(
+                            "converted rms={:.4} peak={:.4}",
+                            rms_level(&converted),
+                            converted.iter().map(|s| s.abs()).fold(0.0f32, f32::max)
+                        ));
                         if pitch_setting != config.pitch_shift {
                             let mut fx_config = VoiceCfg::default();
                             fx_config.pitch_st = config.pitch_shift as f32;
@@ -437,6 +530,7 @@ fn worker_loop(queue: Arc<AiQueue>, source: Arc<Source>, output_rate: u32) {
                         );
                     }
                     Err(error) => {
+                        ai_log(format!("inference failed: {error:#}"));
                         source.set_ai_status(format!("Ошибка обработки ИИ-голоса: {error}"));
                         push_stereo(
                             &stereo,
@@ -448,28 +542,60 @@ fn worker_loop(queue: Arc<AiQueue>, source: Arc<Source>, output_rate: u32) {
                         );
                     }
                 }
+
+                // Converted audio is pushed in one-second blocks. When the
+                // model is faster than real time, wait for the next block to
+                // arrive instead of racing ahead and overflowing playback.
+                queue.trim_to_latest(BATCH_FRAMES);
+                if source.ai_voice_revision() == revision && queue.pending_frames() < BATCH_FRAMES {
+                    let pace = Duration::from_secs_f64(BATCH_FRAMES as f64 / 48_000.0);
+                    if let Some(rest) = pace.checked_sub(convert_started.elapsed()) {
+                        thread::sleep(rest);
+                    }
+                }
             }
         }
     }
 }
 
-fn load_pipeline(config: &AiVoiceConfig) -> Result<(RvcPipeline, &'static str), String> {
+struct LoadedPipeline {
+    pipeline: RvcPipeline,
+    backend: &'static str,
+    fallback_reason: Option<String>,
+}
+
+fn load_pipeline(config: &AiVoiceConfig) -> Result<LoadedPipeline, String> {
     load_pipeline_with_backend(config, true)
 }
 
 fn load_pipeline_with_backend(
     config: &AiVoiceConfig,
     prefer_vulkan: bool,
-) -> Result<(RvcPipeline, &'static str), String> {
-    let manifest = ai_models::validate_model_dir(&config.model_dir)?;
+) -> Result<LoadedPipeline, String> {
+    let root = config
+        .model_dir
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| config.model_dir.clone());
+    let shared = ai_models::shared_rvc_dir(&root);
+    let manifest =
+        ai_models::validate_model_dir_with_companions(&config.model_dir, Some(&shared))?;
     if manifest.engine != ENGINE_MAOLAN_RVC {
-        return Err("пакет использует неподдерживаемый формат для Linux".into());
+        return Err("пакет использует неподдерживаемый движок RVC".into());
     }
+    let companion = |name: &str| {
+        let local = config.model_dir.join(name);
+        if local.is_file() {
+            local
+        } else {
+            shared.join(name)
+        }
+    };
     let base = RvcConfig {
         backend: BackendChoice::Vulkan,
         burnpack_path: Some(config.model_dir.join("generator.bpk")),
-        hubert_path: Some(config.model_dir.join("hubert_v2.bpk")),
-        rmvpe_path: Some(config.model_dir.join("rmvpe.bpk")),
+        hubert_path: Some(companion(ai_models::SHARED_HUBERT_FILE)),
+        rmvpe_path: Some(companion(ai_models::SHARED_RMVPE_FILE)),
         speaker_id: config.speaker_id,
         target_sr: 48_000,
         pitch_shift_semitones: 0,
@@ -478,24 +604,72 @@ fn load_pipeline_with_backend(
     };
 
     if !prefer_vulkan {
-        return RvcPipeline::new(RvcConfig {
+        let started = Instant::now();
+        return match RvcPipeline::new(RvcConfig {
             backend: BackendChoice::Cpu,
             ..base
-        })
-        .map(|pipeline| (pipeline, "CPU"))
-        .map_err(|error| format!("CPU: {error}"));
+        }) {
+            Ok(pipeline) => {
+                ai_log(format!(
+                    "CPU pipeline ready in {:.2}s",
+                    started.elapsed().as_secs_f64()
+                ));
+                Ok(LoadedPipeline {
+                    pipeline,
+                    backend: "CPU",
+                    fallback_reason: None,
+                })
+            }
+            Err(error) => {
+                ai_log(format!("CPU pipeline failed: {error:#}"));
+                Err(format!("CPU: {error}"))
+            }
+        };
     }
 
+    let started = Instant::now();
     match RvcPipeline::new(base.clone()) {
-        Ok(pipeline) => Ok((pipeline, "Vulkan")),
+        Ok(pipeline) => {
+            ai_log(format!(
+                "Vulkan pipeline ready in {:.2}s ({}): {}",
+                started.elapsed().as_secs_f64(),
+                config.model_dir.display(),
+                config.speaker_id
+            ));
+            Ok(LoadedPipeline {
+                pipeline,
+                backend: "Vulkan",
+                fallback_reason: None,
+            })
+        }
         Err(gpu_error) => {
+            let gpu_text = format!("{gpu_error:#}");
+            ai_log(format!(
+                "Vulkan pipeline failed after {:.2}s: {gpu_text}",
+                started.elapsed().as_secs_f64()
+            ));
             let cpu = RvcConfig {
                 backend: BackendChoice::Cpu,
                 ..base
             };
-            RvcPipeline::new(cpu)
-                .map(|pipeline| (pipeline, "CPU"))
-                .map_err(|cpu_error| format!("Vulkan: {gpu_error}; CPU: {cpu_error}"))
+            let cpu_started = Instant::now();
+            match RvcPipeline::new(cpu) {
+                Ok(pipeline) => {
+                    ai_log(format!(
+                        "CPU fallback ready in {:.2}s",
+                        cpu_started.elapsed().as_secs_f64()
+                    ));
+                    Ok(LoadedPipeline {
+                        pipeline,
+                        backend: "CPU",
+                        fallback_reason: Some(short_reason(&gpu_text)),
+                    })
+                }
+                Err(cpu_error) => {
+                    ai_log(format!("CPU fallback failed: {cpu_error:#}"));
+                    Err(format!("Vulkan: {gpu_error}; CPU: {cpu_error}"))
+                }
+            }
         }
     }
 }
@@ -505,15 +679,19 @@ fn apply_rms_match(input: &[f32], output: &mut [f32], amount: f32) {
     if amount == 0.0 || input.is_empty() || output.is_empty() {
         return;
     }
-    let rms = |samples: &[f32]| {
-        (samples.iter().map(|sample| sample * sample).sum::<f32>() / samples.len() as f32).sqrt()
-    };
-    let input_rms = rms(input);
-    let output_rms = rms(output);
+    let input_rms = rms_level(input);
+    let output_rms = rms_level(output);
     if output_rms > 1.0e-7 {
         let gain = (input_rms / output_rms).powf(amount).clamp(0.1, 10.0);
         output.iter_mut().for_each(|sample| *sample *= gain);
     }
+}
+
+fn rms_level(samples: &[f32]) -> f32 {
+    if samples.is_empty() {
+        return 0.0;
+    }
+    (samples.iter().map(|sample| sample * sample).sum::<f32>() / samples.len() as f32).sqrt()
 }
 
 fn push_stereo(
@@ -693,8 +871,9 @@ mod tests {
         };
         let started = Instant::now();
         let prefer_vulkan = std::env::var("VOICE_MIXER_RVC_FORCE_CPU").ok().as_deref() != Some("1");
-        let (pipeline, backend) =
+        let loaded =
             load_pipeline_with_backend(&config, prefer_vulkan).expect("load local RVC pipeline");
+        let (pipeline, backend) = (loaded.pipeline, loaded.backend);
         let load_elapsed = started.elapsed();
         let input = (0..48_000)
             .map(|index| {
@@ -712,5 +891,130 @@ mod tests {
         assert!((output.len() as isize - input.len() as isize).abs() <= 480);
         assert!(output.iter().all(|sample| sample.is_finite()));
         assert!(output.iter().any(|sample| sample.abs() > 1.0e-4));
+    }
+
+    #[test]
+    #[ignore = "requires VOICE_MIXER_RVC_TEST_DIR to profile inference stages"]
+    fn profiles_rvc_inference_stages() {
+        use burn::tensor::{
+            wgpu::{MemoryConfiguration, WgpuBackend},
+            Device, Int, Tensor, TensorData,
+        };
+        let Some(folder) = std::env::var_os("VOICE_MIXER_RVC_TEST_DIR") else {
+            return;
+        };
+        let folder = PathBuf::from(folder);
+        let shared = folder
+            .parent()
+            .expect("model folder parent")
+            .join(".rvc-shared");
+        let device = Device::wgpu_options()
+            .graphics_api(WgpuBackend::Vulkan)
+            .memory_config(MemoryConfiguration::ExclusivePages)
+            .init()
+            .expect("create Vulkan device");
+        let hubert = maolan_vocal::hubert::HubertEncoder::load(
+            shared.join(ai_models::SHARED_HUBERT_FILE),
+            device.clone(),
+        )
+        .expect("load hubert");
+        let rmvpe = maolan_vocal::rmvpe::Rmvpe::load(
+            &shared.join(ai_models::SHARED_RMVPE_FILE),
+            device.clone(),
+        )
+        .expect("load rmvpe");
+        let generator = maolan_vocal::native::Generator::load(
+            &folder.join("generator.bpk"),
+            device.clone(),
+        )
+        .expect("load generator");
+        let x16: Vec<f32> = (0..16_000)
+            .map(|index| 0.15 * (index as f32 * 0.031).sin())
+            .collect();
+        let (chunk, context) = (16000usize, 1920usize);
+        let rate = generator.sample_rate();
+        let hop = rate as usize / 100;
+        eprintln!(
+            "profile input16k={} generator_rate={} uses_pitch={}",
+            x16.len(),
+            rate,
+            generator.uses_pitch()
+        );
+        for pass in 0..2 {
+            let start = 0;
+            let end = (start + chunk).min(x16.len());
+            let n = (end - start).div_ceil(160);
+            let frames = n + 2 * context / 160;
+            let padded: Vec<f32> = (0..frames * 160 + 400)
+                .map(|i| {
+                    let last = x16.len() - 1;
+                    let pos = (start + i).abs_diff(context) % (2 * last).max(1);
+                    x16[pos.min(2 * last - pos)]
+                })
+                .collect();
+            let started = Instant::now();
+            let units = hubert.encode(&padded).expect("hubert encode");
+            let hubert_elapsed = started.elapsed();
+            let indices = Tensor::<1, Int>::from_data(
+                TensorData::new((0..frames).map(|i| (i / 2) as i32).collect::<Vec<_>>(), [frames]),
+                &device,
+            );
+            let started = Instant::now();
+            let units = units.select(0, indices);
+            let mut pitch = rmvpe.estimate(&padded).expect("rmvpe estimate");
+            pitch.truncate(frames);
+            let pitch_elapsed = started.elapsed();
+            let started = Instant::now();
+            let rendered = generator.render(units, &pitch, 0).expect("generator render");
+            let render_elapsed = started.elapsed();
+            let _ = hop;
+            eprintln!(
+                "pass {pass}: n={n} frames={frames} padded={} hubert={hubert_elapsed:?} rmvpe={pitch_elapsed:?} render={render_elapsed:?} out={}",
+                padded.len(),
+                rendered.len()
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "requires VOICE_MIXER_RVC_TEST_DIR to check parallel inference"]
+    fn parallel_rvc_inference_scales() {
+        let Some(folder) = std::env::var_os("VOICE_MIXER_RVC_TEST_DIR") else {
+            return;
+        };
+        let config = AiVoiceConfig {
+            model_dir: folder.into(),
+            pitch_shift: 0,
+            speaker_id: 0,
+            rms_mix_rate: 0.0,
+        };
+        let loaded = load_pipeline_with_backend(&config, true).expect("load local RVC pipeline");
+        let pipeline = std::sync::Arc::new(loaded.pipeline);
+        let input: Vec<f32> = (0..48_000)
+            .map(|index| 0.15 * (index as f32 * 0.031).sin())
+            .collect();
+        let started = Instant::now();
+        let _ = pipeline.infer(&input, 48_000).expect("warm-up infer");
+        eprintln!("warm-up {:?}", started.elapsed());
+        let started = Instant::now();
+        let _ = pipeline.infer(&input, 48_000).expect("sequential infer");
+        eprintln!("sequential 1x {:?}", started.elapsed());
+        let started = Instant::now();
+        let handles: Vec<_> = (0..3)
+            .map(|_| {
+                let pipeline = pipeline.clone();
+                let input = input.clone();
+                std::thread::spawn(move || pipeline.infer(&input, 48_000).expect("parallel infer"))
+            })
+            .collect();
+        let outputs: Vec<_> = handles
+            .into_iter()
+            .map(|handle| handle.join().expect("join infer thread"))
+            .collect();
+        eprintln!(
+            "parallel 3x {:?} (first output samples={})",
+            started.elapsed(),
+            outputs[0].len()
+        );
     }
 }

@@ -15,8 +15,15 @@ pub fn recap_year(moment: LocalMoment) -> Option<i32> {
     }
 }
 
+#[allow(dead_code)] // используется как сезонный помощник и в тестах календаря
 pub fn is_winter_season(moment: LocalMoment) -> bool {
     matches!(moment.month, 12 | 1 | 2)
+}
+
+/// Праздничное оформление включается автоматически на 31 декабря и 1 января
+/// по местному времени. Сохранённый пользователем выбор темы при этом не меняется.
+pub fn is_new_year_period(moment: LocalMoment) -> bool {
+    matches!((moment.month, moment.day), (12, 31) | (1, 1))
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

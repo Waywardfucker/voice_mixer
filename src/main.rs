@@ -24,6 +24,8 @@ mod support;
 mod telemetry;
 mod update;
 mod voice;
+mod winter_ui;
+mod year_recap;
 mod year_stats;
 
 #[cfg(any(target_os = "linux", windows))]
@@ -191,12 +193,12 @@ const THEMES: [(&str, Palette); 9] = [
     (
         "Новый год",
         pal_of(
-            [13, 29, 28],
-            [22, 43, 39],
-            [44, 77, 64],
-            [206, 62, 71],
-            [130, 220, 174],
-            [148, 177, 162],
+            [9, 24, 22],
+            [19, 42, 35],
+            [47, 84, 68],
+            [219, 82, 68],
+            [255, 204, 112],
+            [162, 184, 164],
         ),
     ),
 ];
@@ -214,6 +216,14 @@ fn set_theme(name: &str) {
         .map(|(_, p)| *p)
         .unwrap_or(THEMES[0].1);
     *PAL.write().unwrap() = p;
+}
+
+fn effective_theme_name(selected: &str, moment: seasonal_time::LocalMoment) -> String {
+    if seasonal_time::is_new_year_period(moment) {
+        "Новый год".to_owned()
+    } else {
+        selected.to_owned()
+    }
 }
 
 const GREEN: Color32 = Color32::from_rgb(70, 200, 120);
@@ -273,10 +283,13 @@ fn main() -> eframe::Result<()> {
     update::cleanup_old();
     let cfg = Config::load();
     cfg.save();
-    set_theme(&cfg.theme);
 
     let stats = year_stats::StatsRecorder::open().ok().map(Arc::new);
     let season_clock = Arc::new(seasonal_time::SeasonClock::new());
+    set_theme(&effective_theme_name(
+        &cfg.theme,
+        season_clock.current_moment(),
+    ));
     let shared = Shared::new_with_services(stats, season_clock);
     let resume_running = cfg.running;
     let mut runtime_cfg = cfg.clone();
@@ -647,19 +660,6 @@ fn titlebar_control(
     response.on_hover_text(label)
 }
 
-fn paint_snowflake(painter: &egui::Painter, center: egui::Pos2) {
-    let stroke = Stroke::new(1.4_f32, pal().accent_light);
-    let radius = 5.0;
-    for angle in [
-        0.0_f32,
-        std::f32::consts::FRAC_PI_3,
-        2.0 * std::f32::consts::FRAC_PI_3,
-    ] {
-        let axis = vec2(angle.cos(), angle.sin()) * radius;
-        painter.line_segment([center - axis, center + axis], stroke);
-    }
-}
-
 fn window_resize_edges(ctx: &egui::Context) {
     if ctx.input(|input| input.viewport().maximized.unwrap_or(false)) {
         return;
@@ -788,16 +788,6 @@ fn window_resize_edges(ctx: &egui::Context) {
                     ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(direction));
                 }
             });
-    }
-}
-
-fn format_duration(seconds: u64) -> String {
-    let hours = seconds / 3600;
-    let minutes = (seconds % 3600) / 60;
-    if hours > 0 {
-        format!("{hours} ч {minutes} мин")
-    } else {
-        format!("{minutes} мин")
     }
 }
 
@@ -1040,6 +1030,7 @@ struct App {
     profiles: Vec<String>,
     io_msg: String,
     season_clock: Arc<seasonal_time::SeasonClock>,
+    effective_theme: String,
     stats: Option<Arc<year_stats::StatsRecorder>>,
     star_check: github_star::StarChecker,
     notifications: notifications::Center,
@@ -1176,6 +1167,14 @@ impl App {
         egui::CentralPanel::default()
             .frame(egui::Frame::none().fill(pal().bg))
             .show(ctx, |ui| {
+                if self.new_year_visuals_active() {
+                    winter_ui::paint_background_snow(
+                        ui.painter(),
+                        ui.max_rect(),
+                        ui.input(|input| input.time) as f32,
+                        0.7,
+                    );
+                }
                 if custom_titlebar_enabled(self.cfg.native_window_frame) {
                     self.ui_window_titlebar(ui);
                 }
@@ -1364,6 +1363,7 @@ impl App {
             .map(|voice| voice.activations)
             .sum();
         let season_clock = shared.season_clock.clone();
+        let effective_theme = effective_theme_name(&cfg.theme, season_clock.current_moment());
         Self {
             cfg,
             tx,
@@ -1413,6 +1413,7 @@ impl App {
             profiles: Vec::new(),
             io_msg: String::new(),
             season_clock,
+            effective_theme,
             stats,
             star_check: github_star::StarChecker::new(),
             notifications: notifications::Center::new(&notification_read_ids),
@@ -2475,9 +2476,34 @@ impl App {
         ui.add_space(14.0);
     }
 
-    fn show_winter_decorations(&self) -> bool {
-        self.cfg.theme == "Новый год"
-            && seasonal_time::is_winter_season(self.season_clock.current_moment())
+    fn new_year_visuals_active(&self) -> bool {
+        self.effective_theme == "Новый год"
+    }
+
+    fn refresh_effective_theme(&mut self, ctx: &egui::Context, force: bool) {
+        let wanted = effective_theme_name(&self.cfg.theme, self.season_clock.current_moment());
+        if force || wanted != self.effective_theme {
+            self.effective_theme = wanted;
+            set_theme(&self.effective_theme);
+            apply_style(ctx);
+        }
+    }
+
+    fn paint_new_year_overlay(&self, ctx: &egui::Context) {
+        if !self.new_year_visuals_active() {
+            return;
+        }
+        let avoid_right = if custom_titlebar_enabled(self.cfg.native_window_frame) {
+            132.0
+        } else {
+            0.0
+        };
+        let painter = ctx.layer_painter(egui::LayerId::new(
+            egui::Order::Foreground,
+            egui::Id::new("new_year_garland"),
+        ));
+        let time = ctx.input(|input| input.time) as f32;
+        winter_ui::paint_garland(&painter, ctx.screen_rect(), time, avoid_right);
     }
 
     fn recap_year(&self) -> Option<i32> {
@@ -2489,87 +2515,19 @@ impl App {
 
     fn ui_year_recap(&mut self, ui: &mut egui::Ui) {
         let Some(year) = self.recap_year() else {
-            card(ui, "Итоги года", |ui| {
-                ui.label("Итоги доступны с 30 декабря по 1 января.");
-            });
+            year_recap::show_unavailable(ui);
             return;
         };
         let usage = self.stats.as_ref().map(|stats| stats.snapshot(year));
         let started = self.stats.as_ref().map(|stats| stats.collection_started());
-
-        card(ui, &format!("Итоги {year}"), |ui| {
-            let source = match self.season_clock.source() {
-                seasonal_time::ClockSource::Online => "время сверено через интернет",
-                seasonal_time::ClockSource::Local => "используется время Windows",
-            };
-            ui.label(RichText::new(source).small().color(pal().dim));
-            if let Some(usage) = usage.as_ref() {
-                ui.label(
-                    RichText::new(format!("Воспроизведено звуков: {}", usage.sound_playbacks))
-                        .size(21.0)
-                        .strong(),
-                );
-                ui.add_space(8.0);
-
-                let mut voices = usage.voices.clone();
-                voices.sort_by(|left, right| {
-                    right
-                        .processed_seconds
-                        .cmp(&left.processed_seconds)
-                        .then_with(|| right.activations.cmp(&left.activations))
-                });
-                card(
-                    ui,
-                    "Чаще всего использованные голоса",
-                    |ui| {
-                        if voices.is_empty() {
-                            ui.label("Пока нет записей об активных голосах.");
-                        }
-                        for voice in voices.iter().take(5) {
-                            let name = self
-                                .cfg
-                                .voices
-                                .iter()
-                                .find(|preset| preset.id == voice.id)
-                                .map(|preset| preset.name.as_str())
-                                .unwrap_or(voice.id.as_str());
-                            ui.horizontal(|ui| {
-                                ui.label(RichText::new(name).strong());
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    ui.label(format!("{} включений", voice.activations));
-                                    ui.label(format_duration(voice.processed_seconds));
-                                });
-                            });
-                        }
-                    },
-                );
-
-                let mut sounds = usage.sounds.clone();
-                sounds.sort_by(|left, right| right.playbacks.cmp(&left.playbacks));
-                card(ui, "Самые популярные звуки", |ui| {
-                    if sounds.is_empty() {
-                        ui.label("Пока нет воспроизведённых звуков.");
-                    }
-                    for sound in sounds.iter().take(5) {
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new(&sound.name).strong());
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                ui.label(format!("{} раз", sound.playbacks));
-                            });
-                        });
-                    }
-                });
-                if let Some(started) = started {
-                    ui.label(
-                        RichText::new(collection_message(&started))
-                            .small()
-                            .color(pal().dim),
-                    );
-                }
-            } else {
-                ui.label("Локальная статистика недоступна для записи.");
-            }
-        });
+        year_recap::show(
+            ui,
+            &self.cfg,
+            usage.as_ref(),
+            year,
+            self.season_clock.source(),
+            started.as_deref(),
+        );
         self.ui_star_check(ui);
     }
 
@@ -2654,8 +2612,13 @@ impl App {
                     egui::FontId::proportional(14.0),
                     pal().accent_light,
                 );
-                if self.show_winter_decorations() {
-                    paint_snowflake(painter, title.rect.right_center() - vec2(12.0, 0.0));
+                if self.new_year_visuals_active() {
+                    winter_ui::paint_title_snowflake(
+                        painter,
+                        title.rect.right_center() - vec2(12.0, 0.0),
+                        ui.input(|input| input.time) as f32,
+                        pal().accent_light,
+                    );
                 }
                 if title.drag_started() {
                     ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
@@ -2776,6 +2739,15 @@ impl App {
                 self.cfg.output.as_str()
             };
             ui.label(RichText::new(output).small().color(pal().accent_light));
+            if self.new_year_visuals_active() {
+                ui.add_space(6.0);
+                let width = ui.available_width();
+                let height = ui.available_height().clamp(0.0, 126.0);
+                if height >= 74.0 {
+                    let (rect, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
+                    winter_ui::paint_sidebar_tree(ui.painter(), rect);
+                }
+            }
         });
     }
 
@@ -4472,6 +4444,9 @@ impl App {
         let info = self.shared.info.lock().unwrap().clone();
         let shared = self.shared.clone();
         let ctx = ui.ctx().clone();
+        let active_theme = self.effective_theme.clone();
+        let saved_theme = self.cfg.theme.clone();
+        let festive_forced = seasonal_time::is_new_year_period(self.season_clock.current_moment());
 
         // ── Выход ──
         card(
@@ -4593,9 +4568,23 @@ impl App {
                             .strong()
                             .color(pal().accent_light),
                     );
+                    if festive_forced {
+                        let restore = if saved_theme == "Новый год" {
+                            "После 1 января останется тема «Новый год»."
+                        } else {
+                            "После 1 января вернётся сохранённая тема."
+                        };
+                        ui.label(
+                            RichText::new(format!(
+                                "Новый год сейчас включён автоматически — до 2 января. {restore}"
+                            ))
+                            .small()
+                            .color(pal().accent_light),
+                        );
+                    }
                     ui.horizontal_wrapped(|ui| {
                         for (name, p) in THEMES.iter() {
-                            let sel = self.cfg.theme == *name;
+                            let sel = active_theme == *name;
                             let (rect, resp) =
                                 ui.allocate_exact_size(vec2(112.0, 34.0), Sense::click());
                             let hover = ui.ctx().animate_bool_with_time(
@@ -4630,9 +4619,14 @@ impl App {
                             resp.widget_info(|| {
                                 egui::WidgetInfo::labeled(egui::WidgetType::Button, true, *name)
                             });
+                            let hint = if festive_forced && *name != "Новый год" {
+                                format!("Сохранить тему «{name}» на после праздников")
+                            } else {
+                                format!("Выбрать тему «{name}»")
+                            };
                             let response = resp
                                 .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                .on_hover_text(format!("Выбрать тему «{name}»"));
+                                .on_hover_text(hint);
                             if response.clicked() {
                                 self.cfg.theme = name.to_string();
                             }
@@ -4919,6 +4913,10 @@ impl Drop for App {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.refresh_effective_theme(ctx, false);
+        if self.tab == Tab::Recap && self.recap_year().is_none() {
+            self.tab = Tab::Mixer;
+        }
         let auth_state = self.auth.state();
         match auth_state.clone() {
             auth::State::SignedIn { .. } => {
@@ -4940,6 +4938,7 @@ impl eframe::App for App {
                     return;
                 }
                 self.ui_auth_gate(ctx);
+                self.paint_new_year_overlay(ctx);
                 ctx.request_repaint_after(Duration::from_millis(250));
                 return;
             }
@@ -5117,7 +5116,17 @@ impl eframe::App for App {
                             .fill(pal().card)
                             .inner_margin(egui::Margin::symmetric(16.0, 20.0)),
                     )
-                    .show(ctx, |ui| self.ui_navigation(ui));
+                    .show(ctx, |ui| {
+                        if self.new_year_visuals_active() {
+                            winter_ui::paint_background_snow(
+                                ui.painter(),
+                                ui.max_rect(),
+                                ui.input(|input| input.time) as f32,
+                                1.3,
+                            );
+                        }
+                        self.ui_navigation(ui);
+                    });
             }
             let page_margin = if sidebar { 22.0 } else { 16.0 };
             egui::CentralPanel::default()
@@ -5127,6 +5136,14 @@ impl eframe::App for App {
                         .inner_margin(egui::Margin::symmetric(page_margin, page_margin)),
                 )
                 .show(ctx, |ui| {
+                    if self.new_year_visuals_active() {
+                        winter_ui::paint_background_snow(
+                            ui.painter(),
+                            ui.max_rect(),
+                            ui.input(|input| input.time) as f32,
+                            2.6,
+                        );
+                    }
                     self.ui_window_titlebar(ui);
                     egui::ScrollArea::vertical()
                         .id_salt("main_content_scroll")
@@ -5152,6 +5169,7 @@ impl eframe::App for App {
                                 });
                         });
                 });
+            self.paint_new_year_overlay(ctx);
             self.paint_window_motion(ctx);
             if custom_titlebar_enabled(self.cfg.native_window_frame) {
                 window_resize_edges(ctx);
@@ -5227,8 +5245,7 @@ impl eframe::App for App {
             *self.shared_cfg.lock().unwrap() = self.cfg.clone();
             if self.cfg.theme != self.cfg_prev.theme {
                 self.telemetry.record_counter("theme_switches", 1);
-                set_theme(&self.cfg.theme);
-                apply_style(ctx);
+                self.refresh_effective_theme(ctx, true);
             }
             if self.cfg.interface_font != self.cfg_prev.interface_font {
                 self.telemetry.record_counter("font_switches", 1);
@@ -5280,6 +5297,8 @@ impl eframe::App for App {
                 ))
         {
             60
+        } else if self.tab == Tab::Recap || self.new_year_visuals_active() {
+            80
         } else {
             250
         };

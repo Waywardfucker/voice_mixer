@@ -136,10 +136,6 @@ fn session_http_error(status: u16, body: &str) -> String {
 }
 
 impl AuthManager {
-    pub fn has_saved_session() -> bool {
-        read_saved_token().is_some()
-    }
-
     pub fn empty_for_tests() -> Self {
         let manager = Self::default();
         manager.set_state(State::SignedOut);

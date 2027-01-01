@@ -268,10 +268,8 @@ fn main() -> eframe::Result<()> {
     let startup_hidden = start_menu::launch_hidden();
     #[cfg(not(windows))]
     let startup_hidden = false;
-    let has_saved_account = auth::AuthManager::has_saved_session();
-    let start_in_tray = has_saved_account
-        && (startup_hidden
-            || (cfg!(windows) && std::env::args_os().skip(1).any(|arg| tray_launch_arg(&arg))));
+    let start_in_tray = startup_hidden
+        || (cfg!(windows) && std::env::args_os().skip(1).any(|arg| tray_launch_arg(&arg)));
     let after_update = std::env::args_os()
         .skip(1)
         .any(|arg| arg == "--after-update");
@@ -4913,6 +4911,18 @@ impl Drop for App {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let show = SHOW_REQUESTED.swap(false, Ordering::AcqRel) && !QUIT.load(Ordering::Relaxed);
+        if show {
+            VISIBLE.store(true, Ordering::Relaxed);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        } else if !VISIBLE.load(Ordering::Relaxed) {
+            // eframe всегда показывает окно после первого кадра, даже если оно
+            // создано скрытым. Возвращаем его в трей до явного запроса показа.
+            // Команда должна отправляться до ранних выходов экрана входа.
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        }
         self.refresh_effective_theme(ctx, false);
         if self.tab == Tab::Recap && self.recap_year().is_none() {
             self.tab = Tab::Mixer;
@@ -5070,13 +5080,6 @@ impl eframe::App for App {
         {
             self.tray = make_tray(ctx);
             self.next_tray_retry = Instant::now() + Duration::from_secs(2);
-        }
-        let show = SHOW_REQUESTED.swap(false, Ordering::AcqRel) && !QUIT.load(Ordering::Relaxed);
-        if show {
-            VISIBLE.store(true, Ordering::Relaxed);
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
         }
         let minimized = ctx.input(|i| i.viewport().minimized).unwrap_or(false);
         // Рисуем уже в кадре показа, не дожидаясь обновления флага minimized от winit.
@@ -6461,7 +6464,9 @@ fn show_window(ctx: &egui::Context) {
     let ctx = ctx.clone();
     std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(200));
-        if SHOW_REQUESTED.load(Ordering::Acquire) && !QUIT.load(Ordering::Relaxed) {
+        if (SHOW_REQUESTED.load(Ordering::Acquire) || VISIBLE.load(Ordering::Relaxed))
+            && !QUIT.load(Ordering::Relaxed)
+        {
             native_show_window();
             ctx.request_repaint();
         }
